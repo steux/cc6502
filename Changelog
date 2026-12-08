@@ -1,3 +1,6 @@
+v1.0.34 (12/08/2026) :
+    - Added start_function to make sure there is no border effect when compiling functions after each other 
+
 v1.0.33 (03/16/2026) :
     - Enhanced 16 bits comparison with constants
 
