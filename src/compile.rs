@@ -1971,10 +1971,17 @@ impl<'a> CompilerState<'a> {
                         local_variables.push(s);
                     }
                     self.in_scope_variables.push(map);
+                    // Keep the order of the prototype, if any: self.functions.len() would
+                    // give the same order as the next new function, and the functions with
+                    // the same order would then be sorted in random (HashMap) order
+                    let order = match self.functions.get(&name) {
+                        Some(f) => f.order,
+                        None => self.functions.len(),
+                    };
                     self.functions.insert(
                         name.clone(),
                         Function {
-                            order: self.functions.len(),
+                            order,
                             inline,
                             bank,
                             code: None,

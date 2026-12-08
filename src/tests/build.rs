@@ -23,7 +23,6 @@ use log::debug;
 
 use crate::error::Error;
 use crate::compile::*;
-use crate::assemble::AssemblyCode;
 use crate::generate::*;
 use crate::Args;
 use std::collections::{HashSet, HashMap};
@@ -173,13 +172,7 @@ pub fn simple_build(compiler_state: &CompilerState, writer: &mut dyn Write, args
             if f.1.bank != 0 {
                 nb_banked_functions += 1;
             }
-            gstate.current_bank = f.1.bank;
-
-            gstate.local_label_counter_for = 0;
-            gstate.local_label_counter_if = 0;
-
-            gstate.functions_code.insert(f.0.clone(), AssemblyCode::new());
-            gstate.current_function = Some(f.0.clone());
+            gstate.start_function(f.0, f.1.bank);
             gstate.generate_statement(f.1.code.as_ref().unwrap())?;
             gstate.current_function = None;
 

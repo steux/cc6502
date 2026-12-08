@@ -1213,6 +1213,18 @@ char i; void main() { i = one; }";
     }
 
     #[test]
+    fn flags_reset_between_functions_test() {
+        // The flags left by the previous function (STA x) must not be used by the next one
+        let args = sargs(1);
+        let input = "char x, y; void f() { x = 1; } void g() { if (x) y = 1; } void main() { f(); g(); }";
+        let mut output = Vec::new();
+        compile(input.as_bytes(), &mut output, &args, simple_build).unwrap();
+        let result = str::from_utf8(&output).unwrap();
+        print!("{:?}", result);
+        assert!(result.contains("g\tSUBROUTINE\n\tLDA x\n\tBEQ"));
+    }
+
+    #[test]
     fn function_call_test2() {
         let args = sargs(1);
         let input = "char f() { return Y;} void main() { Y = f(); }";
