@@ -622,6 +622,21 @@ impl<'a> GeneratorState<'a> {
         code.write(self.writer, self.insert_code)
     }
 
+    /// Starts the generation of a new function: the code generator must not assume
+    /// anything about the registers or the flags on entry, since they are what the
+    /// caller left, not what the previous generated function left.
+    pub fn start_function(&mut self, f: &str, bank: u32) {
+        self.local_label_counter_for = 0;
+        self.local_label_counter_if = 0;
+        self.flags = FlagsState::Unknown;
+        self.carry_flag_ok = false;
+        self.acc_in_use = false;
+        self.tmp_in_use = false;
+        self.functions_code.insert(f.to_string(), AssemblyCode::new());
+        self.current_function = Some(f.to_string());
+        self.current_bank = bank;
+    }
+
     pub fn optimize_function(&mut self, f: &str) -> u32 {
         let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
         let nb = code.optimize();
