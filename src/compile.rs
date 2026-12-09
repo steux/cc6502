@@ -218,6 +218,7 @@ pub struct CompilerState<'a> {
     in_scope_variables: Vec<HashMap<String, String>>,
     current_function: String,
     variable_counter: u32,
+    function_counter: usize,
     default_bank: Option<u32>,
     function_bank: Option<u32>,
 }
@@ -1971,13 +1972,13 @@ impl<'a> CompilerState<'a> {
                         local_variables.push(s);
                     }
                     self.in_scope_variables.push(map);
-                    // Keep the order of the prototype, if any: self.functions.len() would
-                    // give the same order as the next new function, and the functions with
-                    // the same order would then be sorted in random (HashMap) order
-                    let order = match self.functions.get(&name) {
-                        Some(f) => f.order,
-                        None => self.functions.len(),
-                    };
+                    // The order is the order of the definition, not of the prototype, so that
+                    // an inline function is always generated before the functions using it.
+                    // It comes from a counter, so that it is unique: self.functions.len()
+                    // would give a function defined after its prototype the same order as
+                    // the next new function, and they would be sorted in random (HashMap) order.
+                    let order = self.function_counter;
+                    self.function_counter += 1;
                     self.functions.insert(
                         name.clone(),
                         Function {
@@ -2155,7 +2156,10 @@ impl<'a> CompilerState<'a> {
             self.functions.insert(
                 name.clone(),
                 Function {
-                    order: self.functions.len(),
+                    order: {
+                        self.function_counter += 1;
+                        self.function_counter - 1
+                    },
                     inline,
                     bank,
                     code: None,
@@ -2419,6 +2423,7 @@ pub fn compile<I: BufRead, O: Write>(
         in_scope_variables: Vec::new(),
         current_function: String::new(),
         variable_counter: 0,
+        function_counter: 0,
         default_bank: None,
         function_bank: None,
     };

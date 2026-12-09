@@ -1,3 +1,6 @@
+v1.0.35 (12/09/2026) :
+    - FIXME: Bad functions order in the last version 
+
 v1.0.34 (12/08/2026) :
     - Added start_function to make sure there is no border effect when compiling functions after each other 
 
