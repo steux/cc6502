@@ -81,6 +81,9 @@ pub struct Args {
     #[arg(default_value = "stdin")]
     pub input: String,
 
+    /// Additional input files, compiled with the first one into the same program
+    pub more_inputs: Vec<String>,
+
     /// Preprocessor definitions
     #[arg(short = 'D')]
     defines: Vec<String>,
@@ -145,6 +148,7 @@ mod tests {
     fn sargs(optimization_level: u8) -> Args {
         Args {
             input: "string".to_string(),
+            more_inputs: Vec::new(),
             output: "string".to_string(),
             include_directories: Vec::new(),
             defines: Vec::new(),

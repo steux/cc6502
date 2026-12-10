@@ -221,6 +221,9 @@ pub struct CompilerState<'a> {
     function_counter: usize,
     default_bank: Option<u32>,
     function_bank: Option<u32>,
+    translation_unit: usize,
+    file_statics: HashMap<String, String>,
+    extern_variables: std::collections::HashSet<String>,
 }
 
 impl<'a> CompilerState<'a> {
@@ -315,6 +318,15 @@ impl<'a> CompilerState<'a> {
         }
     }
 
+    /// Name of a global symbol as seen from the current translation unit
+    /// (static symbols are renamed S<unit>_<name>)
+    fn static_name(&self, name: String) -> String {
+        match self.file_statics.get(&name) {
+            Some(long) => long.clone(),
+            None => name,
+        }
+    }
+
     fn parse_identifier(&'a self, pairs: Pairs<'a, Rule>) -> Result<(String, Box<Expr>), Error> {
         let mut p = pairs;
         let px = p.next().unwrap();
@@ -356,6 +368,11 @@ impl<'a> CompilerState<'a> {
                 }
             }
             None => {
+                let varname = self
+                    .file_statics
+                    .get(varname)
+                    .map(|s| s.as_str())
+                    .unwrap_or(varname);
                 match self.variables.get(varname) {
                     Some(_var) => Ok((varname.into(), subscript)),
                     None => match self.functions.get(varname) {
@@ -1125,6 +1142,8 @@ impl<'a> CompilerState<'a> {
         let mut noholeydma = false;
         let mut screencode = false;
         let mut nopagecross = false;
+        let mut is_static = false;
+        let mut is_extern = false;
 
         for pair in pairs {
             match pair.as_rule() {
@@ -1133,6 +1152,13 @@ impl<'a> CompilerState<'a> {
                         //debug!("{:?}", p);
                         let start = p.as_span().start();
                         match p.as_rule() {
+                            Rule::storage => {
+                                if p.as_str() == "static" {
+                                    is_static = true;
+                                } else {
+                                    is_extern = true;
+                                }
+                            }
                             Rule::var_const => {
                                 var_const_ex = true;
                                 set_const_ex = true;
@@ -1249,7 +1275,10 @@ impl<'a> CompilerState<'a> {
                             }
                             Rule::id_name => {
                                 shortname = p.as_str();
-                                if global {
+                                if global && is_static {
+                                    name = format!("S{}_{}", self.translation_unit, shortname);
+                                    self.file_statics.insert(shortname.into(), name.clone());
+                                } else if global {
                                     name = shortname.into();
                                 } else {
                                     name = format!(
@@ -1259,7 +1288,7 @@ impl<'a> CompilerState<'a> {
                                     );
                                 }
                                 start = p.as_span().start();
-                                if self.variables.get(&name).is_some() {
+                                if !global && self.variables.get(&name).is_some() {
                                     return Err(self.syntax_error(
                                         &format!("Variable {} already defined", &name),
                                         start,
@@ -1309,6 +1338,7 @@ impl<'a> CompilerState<'a> {
                                         if id_name.starts_with("&") {
                                             id_name.remove(0);
                                         }
+                                        let id_name = self.static_name(id_name);
                                         def = VariableDefinition::Value(match pxx.next() {
                                             Some(x) => {
                                                 match x.as_rule() {
@@ -1429,6 +1459,7 @@ impl<'a> CompilerState<'a> {
                                                         if id_name.starts_with("&") {
                                                             id_name.remove(0);
                                                         }
+                                                        let id_name = self.static_name(id_name);
                                                         match pxxx.next() {
                                                             Some(x) => match x.as_rule() {
                                                                 Rule::ptr_low => {
@@ -1511,6 +1542,7 @@ impl<'a> CompilerState<'a> {
                                                             .unwrap()
                                                             .as_str()
                                                             .to_string();
+                                                        let s = self.static_name(s);
                                                         let offset = match pxxx.next() {
                                                             Some(x) => match x.as_rule() {
                                                                 Rule::ptr_offset => {
@@ -1661,6 +1693,35 @@ impl<'a> CompilerState<'a> {
                         }
                     }
 
+                    if global && name != "X" && name != "Y" {
+                        // A global can be declared several times (header included in
+                        // several translation units, extern declaration) as long as
+                        // the declarations agree
+                        if let Some(previous) = self.variables.get(&name) {
+                            if is_extern {
+                                continue; // declaration of an already known variable
+                            }
+                            let same = previous.var_type == var_type
+                                && previous.signed == signed
+                                && previous.memory == memory
+                                && previous.size == size.unwrap_or(1)
+                                && previous.def == def;
+                            if self.extern_variables.remove(&name) {
+                                // definition of a variable declared extern: replace it
+                            } else if same && def == VariableDefinition::None
+                                || same && var_const
+                            {
+                                continue; // identical declaration
+                            } else {
+                                return Err(self.syntax_error(
+                                    &format!("Variable {} already defined", &name),
+                                    start,
+                                ));
+                            }
+                        } else if is_extern {
+                            self.extern_variables.insert(name.clone());
+                        }
+                    }
                     if name != "X" && name != "Y" {
                         if !global {
                             // Insert it also in the local scope
@@ -1906,9 +1967,13 @@ impl<'a> CompilerState<'a> {
         let mut name = String::new();
         let mut parameters = Vec::<String>::new();
         let mut superstart = None;
+        let mut is_static = false;
         for pair in pairs {
             let start = pair.as_span().start();
             match pair.as_rule() {
+                Rule::storage => {
+                    is_static = pair.as_str() == "static";
+                }
                 Rule::inline => {
                     inline = true;
                 }
@@ -1936,6 +2001,14 @@ impl<'a> CompilerState<'a> {
                 }
                 Rule::id_name => {
                     name = pair.as_str().to_string();
+                    if is_static {
+                        let long = format!("S{}_{}", self.translation_unit, name);
+                        self.file_statics.insert(name, long.clone());
+                        name = long;
+                    } else if let Some(long) = self.file_statics.get(&name) {
+                        // definition of a function declared static before
+                        name = long.clone();
+                    }
                     superstart = Some(start);
                 }
                 Rule::var_sign => {
@@ -1964,6 +2037,10 @@ impl<'a> CompilerState<'a> {
                     let mut map = HashMap::<String, String>::new();
                     for i in &self.variables {
                         map.insert(i.0.into(), i.0.into());
+                    }
+                    // static symbols of this translation unit
+                    for (short, long) in &self.file_statics {
+                        map.insert(short.clone(), long.clone());
                     }
                     let mut local_variables = Vec::new();
                     for i in &parameters {
@@ -2178,6 +2255,12 @@ impl<'a> CompilerState<'a> {
     fn compile_decl(&mut self, pairs: Pairs<'a, Rule>) -> Result<(), Error> {
         for pair in pairs {
             match pair.as_rule() {
+                Rule::unit_separator => {
+                    // Start of the next translation unit: its static symbols are not
+                    // visible from the previous one
+                    self.translation_unit += 1;
+                    self.file_statics.clear();
+                }
                 Rule::enclosed_decl => {
                     let mut px = pair.into_inner();
                     self.default_bank = px
@@ -2224,8 +2307,12 @@ impl<'a> CompilerState<'a> {
                             break;
                         }
                     }
-                    self.included_assembler
-                        .push((str.into(), filename, codesize, bank));
+                    // The same assembler code can come from a header included in
+                    // several translation units: insert it once
+                    if !self.included_assembler.iter().any(|a| a.0 == str && a.3 == bank) {
+                        self.included_assembler
+                            .push((str.into(), filename, codesize, bank));
+                    }
                 }
                 _ => {
                     debug!("What's this ? {:?}", pair);
@@ -2385,23 +2472,50 @@ pub fn compile<I: BufRead, O: Write>(
         .op(Op::infix(Rule::mul, Assoc::Left) | Op::infix(Rule::div, Assoc::Left))
         .op(Op::prefix(Rule::neg) | Op::prefix(Rule::not) | Op::prefix(Rule::bnot));
 
-    // Prepare the context
-    let mut context = cpp::Context::new(&args.input);
-    context.include_directories = args.include_directories.clone();
-    #[cfg(feature = "atari2600")]
-    context.define("__ATARI2600__", "1");
-    #[cfg(feature = "atari7800")]
-    context.define("__ATARI7800__", "1");
-    for i in &args.defines {
-        let mut s = i.splitn(2, '=');
-        let def = s.next().unwrap();
-        let value = s.next().unwrap_or("1");
-        context.define(def, value);
-    }
+    // Prepare the context (one per translation unit)
+    let new_context = |filename: &str| {
+        let mut context = cpp::Context::new(filename);
+        context.include_directories = args.include_directories.clone();
+        #[cfg(feature = "atari2600")]
+        context.define("__ATARI2600__", "1");
+        #[cfg(feature = "atari7800")]
+        context.define("__ATARI7800__", "1");
+        for i in &args.defines {
+            let mut s = i.splitn(2, '=');
+            let def = s.next().unwrap();
+            let value = s.next().unwrap_or("1");
+            context.define(def, value);
+        }
+        context
+    };
+    let mut context = new_context(&args.input);
 
     // Start preprocessor
     //debug!("Preprocessor");
-    let mapped_lines = cpp::process(input, &mut preprocessed, &mut context, false)?;
+    let mut mapped_lines = cpp::process(input, &mut preprocessed, &mut context, false)?;
+
+    // Additional translation units: each one is preprocessed with its own
+    // macros, and separated from the previous one by a marker that resets the
+    // visibility of static symbols
+    for filename in &args.more_inputs {
+        let mut unit_context = new_context(filename);
+        unit_context.continue_literals_from(&context);
+        if !preprocessed.is_empty() && !preprocessed.ends_with(b"\n") {
+            preprocessed.push(b'\n');
+        }
+        preprocessed.extend_from_slice(b"__CC6502_UNIT__;\n");
+        mapped_lines.push((std::rc::Rc::new(filename.clone()), 0, None));
+        let file = std::fs::File::open(filename)?;
+        let lines = cpp::process(
+            std::io::BufReader::new(file),
+            &mut preprocessed,
+            &mut unit_context,
+            false,
+        )?;
+        mapped_lines.extend(lines);
+        unit_context.merge_macros(&context);
+        context = unit_context;
+    }
     debug!("Mapped lines = {:?}", mapped_lines);
 
     let preprocessed_utf8 = std::str::from_utf8(&preprocessed)?;
@@ -2426,6 +2540,9 @@ pub fn compile<I: BufRead, O: Write>(
         function_counter: 0,
         default_bank: None,
         function_bank: None,
+        translation_unit: 0,
+        file_statics: HashMap::new(),
+        extern_variables: std::collections::HashSet::new(),
     };
 
     let r = Cc2600Parser::parse(Rule::program, preprocessed_utf8);
