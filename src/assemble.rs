@@ -257,7 +257,7 @@ impl AssemblyCode {
         // Analyze the first instruction to check for a load
         if let Some(AsmLine::Instruction(inst)) = &first {
             if inst.mnemonic == AsmMnemonic::LDA {
-                accumulator = Some(inst.dasm_operand.clone());
+                accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                 flags = FlagsState::A;
             } else if inst.mnemonic == AsmMnemonic::LDX {
                 x_register = Some(inst.dasm_operand.clone());
@@ -320,7 +320,7 @@ impl AssemblyCode {
                         // Analyze the first instruction to check for a load
                         if let Some(AsmLine::Instruction(inst)) = &first {
                             if inst.mnemonic == AsmMnemonic::LDA {
-                                accumulator = Some(inst.dasm_operand.clone());
+                                accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                                 flags = FlagsState::A;
                             } else if inst.mnemonic == AsmMnemonic::LDX {
                                 x_register = Some(inst.dasm_operand.clone());
@@ -560,7 +560,7 @@ impl AssemblyCode {
                                     }
                                 }
                             }
-                            accumulator = Some(inst.dasm_operand.clone());
+                            accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                             flags = FlagsState::A;
                         }
                         AsmMnemonic::LDX => {
@@ -757,7 +757,7 @@ impl AssemblyCode {
                 // Analyze the first instruction to check for a load
                 if let Some(AsmLine::Instruction(inst)) = &first {
                     if inst.mnemonic == AsmMnemonic::LDA {
-                        accumulator = Some(inst.dasm_operand.clone());
+                        accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                     }
                     if inst.mnemonic == AsmMnemonic::LDX {
                         x_register = Some(inst.dasm_operand.clone());
@@ -783,6 +783,42 @@ impl AssemblyCode {
                 second = iter.next();
             }
         }
+    }
+
+    /// CDFJ fast fetch support.
+    ///
+    /// When CDFJ fast fetch mode is on, the cartridge intercepts every
+    /// `LDA #imm` whose operand is <= $23 and returns datastream data instead.
+    /// This pass rewrites every non protected `LDA #imm` that could be hijacked
+    /// into `LDA CDFJ_ID+imm` (an absolute read from a 256 byte identity table
+    /// present in every 6507 bank), which yields the same value and flags.
+    /// Immediates known to be > $23 are left untouched. Protected loads (load()
+    /// intrinsic, or datastream symbols such as DS0DATA) are left untouched:
+    /// they are the intentional datastream reads.
+    pub fn cdfj_protect_immediate_loads(&mut self) -> u32 {
+        let mut nb = 0;
+        for line in self.code.iter_mut() {
+            if let AsmLine::Instruction(inst) = line {
+                if inst.mnemonic == AsmMnemonic::LDA
+                    && !inst.protected
+                    && inst.dasm_operand.starts_with('#')
+                {
+                    let value = &inst.dasm_operand[1..];
+                    let safe = if let Some(hex) = value.strip_prefix('$') {
+                        i64::from_str_radix(hex, 16).map(|v| v > 0x23).unwrap_or(false)
+                    } else {
+                        value.parse::<i64>().map(|v| v > 0x23).unwrap_or(false)
+                    };
+                    if !safe {
+                        inst.dasm_operand = format!("CDFJ_ID+[{}]", value);
+                        inst.nb_bytes = 3;
+                        inst.cycles = 4;
+                        nb += 1;
+                    }
+                }
+            }
+        }
+        nb
     }
 
     pub fn check_branches(&mut self) -> u32 {

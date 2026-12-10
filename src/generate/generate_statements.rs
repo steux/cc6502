@@ -741,7 +741,15 @@ impl<'a> GeneratorState<'a> {
                     };
                     match sub_output {
                         ExprType::Nothing => {
-                            if let VariableDefinition::Value(VariableValue::Int(val)) = &v.def {
+                            if self.bankswitching_scheme.starts_with("CDFJ")
+                                && v.var_type == VariableType::CharPtr
+                                && v.var_const
+                                && crate::generate::generate_asm::is_cdfj_fetcher_name(variable)
+                            {
+                                // CDFJ datastream: keep the symbol so that the
+                                // fast fetch "LDA #<DSxDATA" is recognized
+                                Ok(ExprType::Absolute(variable.into(), false, 0))
+                            } else if let VariableDefinition::Value(VariableValue::Int(val)) = &v.def {
                                 Ok(ExprType::Immediate(*val))
                             } else if high_byte && v.var_type == VariableType::Char && v.signed {
                                 self.generate_sign_extend(

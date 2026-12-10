@@ -518,6 +518,14 @@ impl<'a> GeneratorState<'a> {
             s += &dasm_operand;
         }
 
+        // CDFJ: an immediate load of a datastream symbol (DS0DATA..DS31DATA,
+        // DSCOMM, DSJMP1, DSJMP2, AMPLITUDE) is a fast fetch: it must never be
+        // optimized out nor rewritten.
+        let protected = self.protected
+            || (mnemonic == LDA
+                && self.bankswitching_scheme.starts_with("CDFJ")
+                && is_cdfj_fetcher_operand(&dasm_operand));
+
         if let Some(f) = &self.current_function {
             let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
             let instruction = AsmInstruction {
@@ -526,7 +534,7 @@ impl<'a> GeneratorState<'a> {
                 cycles,
                 cycles_alt,
                 nb_bytes,
-                protected: self.protected,
+                protected,
             };
             code.append_asm(instruction);
         }
@@ -646,6 +654,15 @@ impl<'a> GeneratorState<'a> {
         nb
     }
 
+    pub fn cdfj_protect_immediate_loads(&mut self, f: &str) -> u32 {
+        let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+        let nb = code.cdfj_protect_immediate_loads();
+        if nb > 0 {
+            info!("#{} immediate loads protected against CDFJ fast fetch in function {}", nb, f);
+        }
+        nb
+    }
+
     pub fn check_branches(&mut self, f: &str) -> u32 {
         let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
         let nb = code.check_branches();
@@ -686,4 +703,25 @@ impl<'a> GeneratorState<'a> {
         self.functions_actually_in_use = functions_actually_in_use;
         Ok(())
     }
+}
+
+/// Returns true if a dasm operand is an immediate datastream fetcher symbol
+/// (as defined in cc2600's cdfj.h header).
+pub fn is_cdfj_fetcher_operand(op: &str) -> bool {
+    match op.strip_prefix('#') {
+        Some(n) => is_cdfj_fetcher_name(n.strip_prefix('<').unwrap_or(n)),
+        None => false,
+    }
+}
+
+/// Returns true if a symbol is a CDFJ datastream fetcher (DS0DATA..DS31DATA,
+/// DSCOMM, DSJMP, DSJMP1, DSJMP2, AMPLITUDE)
+pub fn is_cdfj_fetcher_name(name: &str) -> bool {
+    if matches!(name, "DSCOMM" | "DSJMP" | "DSJMP1" | "DSJMP2" | "AMPLITUDE") {
+        return true;
+    }
+    if let Some(n) = name.strip_prefix("DS").and_then(|n| n.strip_suffix("DATA")) {
+        return n.parse::<u32>().map(|v| v < 32).unwrap_or(false);
+    }
+    false
 }
