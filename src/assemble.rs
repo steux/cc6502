@@ -796,7 +796,7 @@ impl AssemblyCode {
     /// Immediates known to be > $23 are left untouched. Protected loads (load()
     /// intrinsic, or datastream symbols such as DS0DATA) are left untouched:
     /// they are the intentional datastream reads.
-    pub fn cdfj_protect_immediate_loads(&mut self) -> u32 {
+    pub fn cdfj_protect_immediate_loads(&mut self, constant: &mut dyn FnMut(&str) -> String) -> u32 {
         let mut nb = 0;
         for line in self.code.iter_mut() {
             if let AsmLine::Instruction(inst) = line {
@@ -811,7 +811,7 @@ impl AssemblyCode {
                         value.parse::<i64>().map(|v| v > 0x23).unwrap_or(false)
                     };
                     if !safe {
-                        inst.dasm_operand = format!("CDFJ_ID+[{}]", value);
+                        inst.dasm_operand = constant(value);
                         inst.nb_bytes = 3;
                         inst.cycles = 4;
                         nb += 1;
@@ -820,6 +820,38 @@ impl AssemblyCode {
             }
         }
         nb
+    }
+
+    /// True if the code ends with an unconditional jump (JMP instruction or
+    /// inline "jmp ..."), so that nothing follows it: no RTS is needed
+    pub fn ends_with_jump(&self) -> bool {
+        for line in self.code.iter().rev() {
+            match line {
+                AsmLine::Comment(_) => continue,
+                AsmLine::Instruction(inst) => return inst.mnemonic == AsmMnemonic::JMP,
+                AsmLine::Inline(s, _) => {
+                    return s.split_whitespace().next().map(|w| w.eq_ignore_ascii_case("jmp")).unwrap_or(false)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Words of the inline assembler lines (to find the functions they reference)
+    pub fn inline_words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        for line in &self.code {
+            if let AsmLine::Inline(s, _) = line {
+                let code = s.split(';').next().unwrap_or("");
+                for w in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !w.is_empty() {
+                        words.push(w.to_string());
+                    }
+                }
+            }
+        }
+        words
     }
 
     pub fn check_branches(&mut self) -> u32 {

@@ -85,6 +85,8 @@ pub struct GeneratorState<'a> {
     x_indexed: bool,
     y_indexed: bool,
     pub uses_ccsavx: bool,
+    // CDFJ: constants read from ROM instead of LDA #n, by bank (values in order)
+    pub cdfj_constants: HashMap<u32, Vec<String>>,
     sub_output: Option<ExprType>,
 }
 

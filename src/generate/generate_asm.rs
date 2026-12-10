@@ -70,6 +70,7 @@ impl<'a> GeneratorState<'a> {
             x_indexed: false,
             y_indexed: false,
             uses_ccsavx: false,
+            cdfj_constants: HashMap::new(),
             sub_output: None,
         }
     }
@@ -703,6 +704,11 @@ impl<'a> GeneratorState<'a> {
         Ok(())
     }
 
+    /// True if the code of the function ends with an unconditional jump
+    pub fn function_ends_with_jump(&self, f: &str) -> bool {
+        self.functions_code.get(f).map(|c| c.ends_with_jump()).unwrap_or(false)
+    }
+
     pub fn write_function(&mut self, f: &str) -> Result<usize, std::io::Error> {
         let code: &AssemblyCode = self.functions_code.get(f).unwrap();
         code.write(self.writer, self.insert_code)
@@ -732,9 +738,22 @@ impl<'a> GeneratorState<'a> {
         nb
     }
 
+    /// CDFJ: constants loaded in A are read from a pool of constants stored
+    /// in the bank of the function (one byte per distinct value: CDFJ_K<bank>_<n>)
     pub fn cdfj_protect_immediate_loads(&mut self, f: &str) -> u32 {
+        let bank = self.compiler_state.functions.get(f).map(|x| x.bank).unwrap_or(0);
+        let pool = self.cdfj_constants.entry(bank).or_default();
         let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
-        let nb = code.cdfj_protect_immediate_loads();
+        let nb = code.cdfj_protect_immediate_loads(&mut |value: &str| {
+            let n = match pool.iter().position(|v| v == value) {
+                Some(n) => n,
+                None => {
+                    pool.push(value.to_string());
+                    pool.len() - 1
+                }
+            };
+            format!("CDFJ_K{}_{}", bank, n)
+        });
         if nb > 0 {
             info!("#{} immediate loads protected against CDFJ fast fetch in function {}", nb, f);
         }
@@ -766,12 +785,35 @@ impl<'a> GeneratorState<'a> {
                     self.function_is_actually_in_use(fx, functions_actually_in_use);
                 }
             }
+            // Functions referenced by inline assembler (asm("jmp name"))
+            if let Some(code) = self.functions_code.get(f) {
+                for w in code.inline_words() {
+                    if w != f && self.compiler_state.functions.contains_key(&w) {
+                        self.function_is_actually_in_use(&w, functions_actually_in_use);
+                    }
+                }
+            }
         }
     }
 
     pub fn compute_functions_actually_in_use(&mut self) -> Result<(), Error> {
         let mut functions_actually_in_use = HashSet::<String>::new();
         self.function_is_actually_in_use("main", &mut functions_actually_in_use);
+        // Functions referenced by included assembler code (jmp name, jsr name)
+        let mut referenced = Vec::new();
+        for a in &self.compiler_state.included_assembler {
+            for line in a.0.lines() {
+                let code = line.split(';').next().unwrap_or("");
+                for word in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if self.compiler_state.functions.contains_key(word) {
+                        referenced.push(word.to_string());
+                    }
+                }
+            }
+        }
+        for f in referenced {
+            self.function_is_actually_in_use(&f, &mut functions_actually_in_use);
+        }
         for i in &self.compiler_state.functions {
             if i.1.interrupt {
                 self.function_is_actually_in_use(i.0, &mut functions_actually_in_use);
