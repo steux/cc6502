@@ -786,6 +786,25 @@ impl<'a> GeneratorState<'a> {
                     }
                 }
                 variable => {
+                    // array[K + X], array[Y + K]: indexed addressing with a constant offset
+                    if let Some((reg, k)) = constant_offset_subscript(sub) {
+                        let v = self.compiler_state.get_variable(variable);
+                        let array = v.var_type != VariableType::Char
+                            && v.var_type != VariableType::Short
+                            && !(v.var_type == VariableType::CharPtr && !v.var_const && v.size == 1)
+                            && !(high_byte && v.var_type == VariableType::CharPtr && v.signed);
+                        let free = if reg == "X" { !self.saved_x } else { !self.saved_y };
+                        if array && free {
+                            let name = format!("{}+{}", variable, k);
+                            if reg == "X" {
+                                self.x_indexed = true;
+                                return Ok(ExprType::AbsoluteX(name));
+                            } else {
+                                self.y_indexed = true;
+                                return Ok(ExprType::AbsoluteY(name));
+                            }
+                        }
+                    }
                     let v = self.compiler_state.get_variable(variable);
                     let dummy = if let Expr::Nothing = **sub {
                         None
@@ -1413,4 +1432,26 @@ impl<'a> GeneratorState<'a> {
         self.purge_deferred_plusplus_and_savey()?;
         Ok(())
     }
+}
+
+/// Subscript K + X, X + K, K + Y or Y + K (0 < K < 256): returns the register and K
+fn constant_offset_subscript(sub: &Expr) -> Option<(&'static str, i32)> {
+    if let Expr::BinOp { lhs, op: Operation::Add(false), rhs } = sub {
+        let reg = |e: &Expr| match e {
+            Expr::Identifier(name, s) if matches!(**s, Expr::Nothing) && name == "X" => Some("X"),
+            Expr::Identifier(name, s) if matches!(**s, Expr::Nothing) && name == "Y" => Some("Y"),
+            _ => None,
+        };
+        let k = |e: &Expr| match e {
+            Expr::Integer(v) if *v > 0 && *v < 256 => Some(*v),
+            _ => None,
+        };
+        if let (Some(r), Some(v)) = (reg(lhs), k(rhs)) {
+            return Some((r, v));
+        }
+        if let (Some(v), Some(r)) = (k(lhs), reg(rhs)) {
+            return Some((r, v));
+        }
+    }
+    None
 }

@@ -34,17 +34,19 @@
 //! 8 bits index of a structure in its pool, so that p->x is obj__x[p]:
 //!
 //! ```c
-//! struct obj enemies[4], player;   // pool obj: enemies = 0..3, player = 4
-//! struct obj *p = &player;         // unsigned char p = 4;
+//! struct obj enemies[4], player;   // pool obj: enemies = 1..4, player = 5
+//! struct obj *p = &player;         // unsigned char p = 5;
 //! p->x = 1;                        // obj__x[p] = 1;
 //! p++;                             // next structure of the pool
 //! ```
 //!
 //! "const struct obj *" points to the ROM pool. Pointer fields are allowed
-//! (struct node { struct node *next; }). Structures passed by value to a
-//! function are passed field by field.
+//! (struct node { struct node *next; }). Index 0 of every pool is reserved:
+//! it is the NULL pointer. Structures passed by value to a function are
+//! passed field by field. A function returning a structure writes it to its
+//! return area (global variables NAME__ret<field>), read by the caller.
 //!
-//! Not supported: structures returned by value, the address of a local
+//! Not supported: the address of a local
 //! structure or of a structure placed in a specific memory (superchip,
 //! display, bankN...), array fields in structures used through pointers.
 //!
@@ -144,6 +146,7 @@ struct StructRef {
     address: Option<Vec<Piece>>,  // index of the structure in its pool
     decay: Option<usize>,         // pooled array used as a value: index of its first element
     end: usize,                   // index after the reference
+    call: Option<Vec<Piece>>,     // call of a function returning a structure, made before reading
 }
 
 #[derive(Debug, Clone)]
@@ -336,6 +339,10 @@ struct Lowering<'a> {
     pending_params: Option<HashMap<String, VarInfo>>,
     // Functions returning a pointer to a structure
     returns_pointer: HashMap<String, (String, Class)>,
+    // Functions returning a structure (through their return area NAME__ret...)
+    returns_struct: HashMap<String, String>,
+    pending_fn: Option<String>,
+    current_fn: Option<String>,
 }
 
 impl<'a> Lowering<'a> {
@@ -684,6 +691,9 @@ impl<'a> Lowering<'a> {
     /// Value of a pointer field initializer: 0, &name or &name[k]
     fn pointer_init(&self, value: &str, pos: usize) -> Result<String, Error> {
         let v: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        if v == "NULL" {
+            return Ok("0".into());
+        }
         if v.chars().all(|c| c.is_ascii_digit()) {
             return Ok(v);
         }
@@ -818,11 +828,26 @@ impl<'a> Lowering<'a> {
             let var_pos = self.pos(j);
             j = self.next(j + 1);
             if self.text(j) == "(" {
-                if !pointer {
-                    return Err(self.error(var_pos, "Structures can't be returned by functions (return a pointer)"));
-                }
                 if !top_level {
                     return Err(self.error(var_pos, "Unexpected function declaration"));
+                }
+                if !pointer {
+                    // Function returning a structure: the structure is returned in
+                    // global variables NAME__ret<field>, and the function returns void
+                    self.returns_struct.insert(var.clone(), struct_name.to_string());
+                    let storage = if is_static { "static " } else { "" };
+                    for leaf in &leaves {
+                        out.push_str(&format!("{}{} {}__ret{}", storage, leaf.type_text, var, leaf.suffix));
+                        if let Some(n) = leaf.array {
+                            out.push_str(&format!("[{}]", n));
+                        }
+                        out.push_str("; ");
+                    }
+                    let (params, end, scope) = self.lower_params(j)?;
+                    self.pending_params = Some(scope);
+                    self.pending_fn = Some(var.clone());
+                    out.push_str(format!("{} void {}{}", prefix, var, params).trim_start());
+                    return Ok((out, end));
                 }
                 // Function returning a pointer to a structure
                 self.returns_pointer.insert(
@@ -831,6 +856,7 @@ impl<'a> Lowering<'a> {
                 );
                 let (params, end, scope) = self.lower_params(j)?;
                 self.pending_params = Some(scope);
+                self.pending_fn = Some(var.clone());
                 out.push_str(&format!("{} unsigned char {}{}", prefix, var, params).trim_start().to_string());
                 return Ok((out, end));
             }
@@ -1029,6 +1055,19 @@ impl<'a> Lowering<'a> {
         }
         let name = self.text(id).to_string();
         let mut j = self.next(id + 1);
+        // Call of a function returning a structure: f(...), f(...).field
+        if !deref && self.text(j) == "(" {
+            if let Some(ty) = self.returns_struct.get(&name).cloned() {
+                let close = self.matching(j)?;
+                let a = self.next(close + 1);
+                let call = vec![Piece::Text(format!("{}(", name)), Piece::Raw(j, close), Piece::Text(")".into())];
+                let r = self.fields(ty, format!("{}__ret", name), None, None, a, close + 1, false)?;
+                return Ok(r.map(|mut r| {
+                    r.call = Some(call);
+                    r
+                }));
+            }
+        }
         // Call of a function returning a pointer to a structure: f(...)->field
         if !deref && self.text(j) == "(" {
             if let Some((ty, class)) = self.returns_pointer.get(&name).cloned() {
@@ -1082,7 +1121,7 @@ impl<'a> Lowering<'a> {
                 if info.count.is_none() && raw.is_some() {
                     return Err(self.error(self.pos(i), "Unsupported dereference"));
                 }
-                return Ok(Some(StructRef {
+                return Ok(Some(StructRef { call: None,
                     flat,
                     sub: Some(e.clone()),
                     whole: Some(ty),
@@ -1096,7 +1135,7 @@ impl<'a> Lowering<'a> {
                 arrow_ok = true;
             } else if !(pointer_element && self.text(j) == ".") {
                 if pointer_element {
-                    return Ok(Some(StructRef { flat, sub: Some(e.clone()), whole: Some(ty), address: Some(e), decay: None, end }));
+                    return Ok(Some(StructRef { call: None, flat, sub: Some(e.clone()), whole: Some(ty), address: Some(e), decay: None, end }));
                 }
                 return Ok(None); // pointer used as a value
             }
@@ -1111,7 +1150,7 @@ impl<'a> Lowering<'a> {
                     return Err(self.error(self.pos(id), &format!("{} is an array of structures: an index is needed", name)));
                 }
                 if let Some((_, k)) = info.pool {
-                    return Ok(Some(StructRef { flat: name, sub: None, whole: None, address: None, decay: Some(k), end }));
+                    return Ok(Some(StructRef { call: None, flat: name, sub: None, whole: None, address: None, decay: Some(k), end }));
                 }
                 return Err(self.error(self.pos(id), &format!("Structure array {} used as a value", name)));
             }
@@ -1173,7 +1212,7 @@ impl<'a> Lowering<'a> {
                 match field.field_type {
                     FieldType::Struct(s) => ty = s,
                     FieldType::Scalar { .. } => {
-                        return Ok(Some(StructRef { flat, sub, whole: None, address: None, decay: None, end }));
+                        return Ok(Some(StructRef { call: None, flat, sub, whole: None, address: None, decay: None, end }));
                     }
                     FieldType::Pointer(t2, c2) => {
                         if self.text(j) == "->" {
@@ -1189,14 +1228,14 @@ impl<'a> Lowering<'a> {
                             address = Some(e);
                             arrow_ok = true;
                         } else {
-                            return Ok(Some(StructRef { flat, sub, whole: None, address: None, decay: None, end }));
+                            return Ok(Some(StructRef { call: None, flat, sub, whole: None, address: None, decay: None, end }));
                         }
                     }
                 }
             } else if op == "->" {
                 return Err(self.error(self.pos(j), "'->' needs a pointer to a structure"));
             } else {
-                return Ok(Some(StructRef { flat, sub, whole: Some(ty), address, decay: None, end }));
+                return Ok(Some(StructRef { call: None, flat, sub, whole: Some(ty), address, decay: None, end }));
             }
         }
     }
@@ -1229,7 +1268,16 @@ impl<'a> Lowering<'a> {
         let mut i = start;
         let mut statement_start = start == 0;
         let mut last_value = false; // previous token is a value (binary operator follows)
+        // Previous significant token (the '(' of a call when lowering its arguments)
         let mut prev = String::new();
+        let mut k = start;
+        while k > 0 {
+            k -= 1;
+            if self.tokens[k].kind != Kind::Space {
+                prev = self.tokens[k].text.clone();
+                break;
+            }
+        }
         while i < end {
             let tok = self.tokens[i].clone();
             if tok.kind == Kind::Space || tok.kind == Kind::Opaque {
@@ -1345,6 +1393,7 @@ impl<'a> Lowering<'a> {
                 let open = self.next(i + 1);
                 let (params, e, scope) = self.lower_params(open)?;
                 self.pending_params = Some(scope);
+                self.pending_fn = Some(tok.text.clone());
                 out.push_str(&tok.text);
                 out.push_str(&params);
                 out.push_str(&self.newlines(i, e));
@@ -1383,6 +1432,57 @@ impl<'a> Lowering<'a> {
                         i = close + 1;
                         statement_start = false;
                         last_value = true;
+                        continue;
+                    }
+                }
+            }
+
+            // NULL pointer: index 0 (reserved in every pool)
+            if tok.text == "NULL" && self.lookup("NULL").is_none() {
+                out.push('0');
+                i += 1;
+                statement_start = false;
+                last_value = true;
+                prev = "0".into();
+                continue;
+            }
+
+            // return of a structure: copied to the return area of the function
+            if tok.text == "return" {
+                if let Some(f) = self.current_fn.clone() {
+                    if let Some(ty) = self.returns_struct.get(&f).cloned() {
+                        let v = self.next(i + 1);
+                        if self.text(v) == ";" {
+                            out.push_str("return");
+                            i += 1;
+                            continue;
+                        }
+                        let r = self.struct_ref(v)?;
+                        let r = match r {
+                            Some(r) if r.whole.as_ref() == Some(&ty) && r.decay.is_none() && self.text(self.next(r.end)) == ";" => r,
+                            _ => return Err(self.error(tok.pos, &format!("{} must return a structure of type {}", f, ty))),
+                        };
+                        let semicolon = self.next(r.end);
+                        let rsub = self.render_sub(&r.sub)?;
+                        let mut parts = Vec::new();
+                        if let Some(c) = &r.call {
+                            parts.push(self.render(c)?);
+                        }
+                        for leaf in self.leaves(&ty) {
+                            match leaf.array {
+                                None => parts.push(format!("{}__ret{} = {}{}{}", f, leaf.suffix, r.flat, leaf.suffix, rsub)),
+                                Some(k) => {
+                                    for e in 0..k {
+                                        parts.push(format!("{}__ret{}[{}] = {}{}{}[{}]", f, leaf.suffix, e, r.flat, leaf.suffix, rsub, e));
+                                    }
+                                }
+                            }
+                        }
+                        out.push_str(&format!("{{ {}; return; }}", parts.join(", ")));
+                        out.push_str(&self.newlines(i, semicolon + 1));
+                        i = semicolon + 1;
+                        statement_start = true;
+                        last_value = false;
                         continue;
                     }
                 }
@@ -1431,6 +1531,16 @@ impl<'a> Lowering<'a> {
                     match r.whole.clone() {
                         None => {
                             let s = self.render_sub(&r.sub)?;
+                            if let Some(c) = &r.call {
+                                // f().field: (f(), f__ret__field)
+                                let c = self.render(c)?;
+                                out.push_str(&format!("({}, {}{})", c, r.flat, s));
+                                out.push_str(&self.newlines(i, r.end));
+                                i = r.end;
+                                statement_start = false;
+                                last_value = true;
+                                continue;
+                            }
                             out.push_str(&r.flat);
                             out.push_str(&s);
                             out.push_str(&self.newlines(i, r.end));
@@ -1441,6 +1551,18 @@ impl<'a> Lowering<'a> {
                         }
                         Some(st) => {
                             let after = self.next(r.end);
+                            if let Some(c) = &r.call {
+                                // Call of a function returning a structure, result unused
+                                if statement_start && self.text(after) == ";" {
+                                    let c = self.render(c)?;
+                                    out.push_str(&c);
+                                    out.push_str(&self.newlines(i, r.end));
+                                    i = r.end;
+                                    statement_start = false;
+                                    last_value = true;
+                                    continue;
+                                }
+                            }
                             // Whole structure assignment: a = b; *p = c[i]; ...
                             if statement_start && self.text(after) == "=" {
                                 let rhs_start = self.next(after + 1);
@@ -1450,6 +1572,9 @@ impl<'a> Lowering<'a> {
                                         let lsub = self.render_sub(&r.sub)?;
                                         let rsub = self.render_sub(&rhs.sub)?;
                                         let mut parts = Vec::new();
+                                        if let Some(c) = &rhs.call {
+                                            parts.push(self.render(c)?);
+                                        }
                                         for leaf in self.leaves(&st) {
                                             match leaf.array {
                                                 None => parts.push(format!(
@@ -1483,7 +1608,12 @@ impl<'a> Lowering<'a> {
                                     return Err(self.error(tok.pos, "Structures with array fields can't be passed by value"));
                                 }
                                 let s = self.render_sub(&r.sub)?;
-                                let args: Vec<String> = leaves.iter().map(|l| format!("{}{}{}", r.flat, l.suffix, s)).collect();
+                                let mut args: Vec<String> = leaves.iter().map(|l| format!("{}{}{}", r.flat, l.suffix, s)).collect();
+                                if let Some(c) = &r.call {
+                                    // g(f()): the call is made with the first argument
+                                    let c = self.render(c)?;
+                                    args[0] = format!("({}, {})", c, args[0]);
+                                }
                                 out.push_str(&args.join(", "));
                                 out.push_str(&self.newlines(i, r.end));
                                 i = r.end;
@@ -1506,6 +1636,7 @@ impl<'a> Lowering<'a> {
             match tok.text.as_str() {
                 "{" => {
                     let scope = if self.scopes.len() == 1 {
+                        self.current_fn = self.pending_fn.take();
                         self.pending_params.take().unwrap_or_default()
                     } else {
                         HashMap::new()
@@ -1515,11 +1646,15 @@ impl<'a> Lowering<'a> {
                 "}" => {
                     if self.scopes.len() > 1 {
                         self.scopes.pop();
+                        if self.scopes.len() == 1 {
+                            self.current_fn = None;
+                        }
                     }
                 }
                 ";" => {
                     if self.scopes.len() == 1 {
                         self.pending_params = None;
+                        self.pending_fn = None;
                     }
                 }
                 _ => (),
@@ -1551,7 +1686,7 @@ impl<'a> Lowering<'a> {
                 match key.1 {
                     Class::Ram => out.push_str(&format!("{} {}{}[{}]; ", leaf.type_text, base, leaf.suffix, pool.size)),
                     Class::Rom => {
-                        let mut values = vec![String::new(); pool.size];
+                        let mut values = vec!["0".to_string(); pool.size];
                         for inst in &pool.instances {
                             let off = pool.offsets[&inst.key];
                             let n = inst.count.unwrap_or(1);
@@ -1598,6 +1733,9 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
         unit: 0,
         pending_params: None,
         returns_pointer: HashMap::new(),
+        returns_struct: HashMap::new(),
+        pending_fn: None,
+        current_fn: None,
     };
     if pooled.is_empty() {
         let mut lowering = new(HashMap::new(), true);
@@ -1611,7 +1749,7 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
     let mut pools = first.pools;
     // Arrays first (offset 0 for the first one: faster access), then single structures
     for pool in pools.values_mut() {
-        let mut offset = 0;
+        let mut offset = 1; // index 0 is the NULL pointer
         let mut order: Vec<usize> = (0..pool.instances.len()).collect();
         order.sort_by_key(|&k| (pool.instances[k].count.is_none(), k));
         for k in order {
@@ -1624,7 +1762,7 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
     if let Some(p) = pools.values().find(|p| p.size > 256) {
         let _ = p;
         return Err(Error::Configuration {
-            error: "A pool of structures used through pointers can't have more than 256 elements".into(),
+            error: "A pool of structures used through pointers can't have more than 255 elements".into(),
         });
     }
     // Second pass: generate the code

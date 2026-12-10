@@ -235,7 +235,11 @@ impl<'a> CompilerState<'a> {
     }
 
     pub fn get_variable(&self, name: &str) -> &Variable {
-        self.variables.get(name).unwrap()
+        match self.variables.get(name) {
+            Some(v) => v,
+            // array+offset (indexed addressing with a constant offset)
+            None => self.variables.get(name.split('+').next().unwrap()).unwrap(),
+        }
     }
 
     pub fn sorted_functions(&self) -> Vec<(&String, &Function<'a>)> {
