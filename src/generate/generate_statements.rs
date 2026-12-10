@@ -344,7 +344,7 @@ impl<'a> GeneratorState<'a> {
                                 Ok(ExprType::Absolute(var.clone(), true, 0))
                             } else {
                                 // We have to use indirect addressing for this deref
-                                if self.tmp_in_use {
+                                if self.tmp_in_use || self.y_indexed {
                                     Err(self
                                         .compiler_state
                                         .syntax_error("Code too complex for the compiler", pos))
@@ -846,6 +846,7 @@ impl<'a> GeneratorState<'a> {
                             }
                         }
                         ExprType::X => {
+                            self.x_indexed = true;
                             if v.var_type != VariableType::Char && v.var_type != VariableType::Short
                             {
                                 if high_byte && v.var_type == VariableType::CharPtr && v.signed {
@@ -863,6 +864,7 @@ impl<'a> GeneratorState<'a> {
                             }
                         }
                         ExprType::Y => {
+                            self.y_indexed = true;
                             if v.var_type != VariableType::Char && v.var_type != VariableType::Short
                             {
                                 if high_byte && v.var_type == VariableType::CharPtr && v.signed {
@@ -903,8 +905,9 @@ impl<'a> GeneratorState<'a> {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Subscript not allowed on variables", pos))
-                            } else if (tmp_in_use || self.tmp_in_use || self.saved_y)
+                            } else if (tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed)
                                 && !self.saved_x
+                                && !self.x_indexed
                                 && !(v.var_type == VariableType::CharPtr
                                     && !v.var_const
                                     && v.size == 1)
@@ -923,7 +926,7 @@ impl<'a> GeneratorState<'a> {
                                 }
                                 self.saved_x = true;
                                 Ok(ExprType::AbsoluteX(variable.into()))
-                            } else if tmp_in_use || self.tmp_in_use || self.saved_y {
+                            } else if tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Code too complex for the compiler", pos))
@@ -944,8 +947,9 @@ impl<'a> GeneratorState<'a> {
                             }
                         }
                         _ => {
-                            if (tmp_in_use || self.tmp_in_use || self.saved_y)
+                            if (tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed)
                                 && !self.saved_x
+                                && !self.x_indexed
                                 && !(v.var_type == VariableType::CharPtr
                                     && !v.var_const
                                     && v.size == 1)
@@ -964,7 +968,7 @@ impl<'a> GeneratorState<'a> {
                                 }
                                 self.saved_x = true;
                                 Ok(ExprType::AbsoluteX(variable.into()))
-                            } else if tmp_in_use || self.tmp_in_use || self.saved_y {
+                            } else if tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Code too complex for the compiler", pos))

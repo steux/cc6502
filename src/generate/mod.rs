@@ -81,6 +81,9 @@ pub struct GeneratorState<'a> {
     carry_propagation_error: bool,
     saved_y: bool,
     saved_x: bool,
+    // X or Y is the subscript of an operand still to be used
+    x_indexed: bool,
+    y_indexed: bool,
     pub uses_ccsavx: bool,
     sub_output: Option<ExprType>,
 }

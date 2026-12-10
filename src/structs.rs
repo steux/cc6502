@@ -28,16 +28,30 @@
 //! enemies[i].x = 3;             // enemies__x[i] = 3;
 //! ```
 //!
-//! Supported: struct and typedef definitions, nested structures, array fields
-//! (in structures that are not arrays), arrays of structures, initializers,
-//! memory qualifiers (they apply to every field), sizeof, and whole structure
-//! assignment (a = b, a[i] = b[j]). Not supported: pointers to structures,
-//! structures as function parameters or return values.
+//! Pointers to structures. The global variables of a structure type used
+//! through pointers are gathered in one pool per type (one array per field):
+//! one pool in RAM, and one in ROM for the const variables. A pointer is the
+//! 8 bits index of a structure in its pool, so that p->x is obj__x[p]:
+//!
+//! ```c
+//! struct obj enemies[4], player;   // pool obj: enemies = 0..3, player = 4
+//! struct obj *p = &player;         // unsigned char p = 4;
+//! p->x = 1;                        // obj__x[p] = 1;
+//! p++;                             // next structure of the pool
+//! ```
+//!
+//! "const struct obj *" points to the ROM pool. Pointer fields are allowed
+//! (struct node { struct node *next; }). Structures passed by value to a
+//! function are passed field by field.
+//!
+//! Not supported: structures returned by value, the address of a local
+//! structure or of a structure placed in a specific memory (superchip,
+//! display, bankN...), array fields in structures used through pointers.
 //!
 //! Line breaks are preserved, so that error messages keep pointing to the
 //! right line of the right file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::error::Error;
@@ -60,10 +74,18 @@ struct Token {
     pos: usize,
 }
 
+/// Memory of a pool: RAM, or ROM for const structures
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Class {
+    Ram,
+    Rom,
+}
+
 #[derive(Debug, Clone)]
 enum FieldType {
     Scalar { type_text: String, bytes: usize },
     Struct(String),
+    Pointer(String, Class),
 }
 
 #[derive(Debug, Clone)]
@@ -79,24 +101,24 @@ struct StructDef {
 }
 
 /// A scalar variable produced by a structure: name suffix, C type, size of
-/// its own array (array field) and size in bytes of one element
+/// its own array (array field), size in bytes of one element, and pointed
+/// structure for pointer fields
 #[derive(Debug, Clone)]
 struct Leaf {
     suffix: String,
     type_text: String,
     array: Option<usize>,
     bytes: usize,
+    pointer: Option<(String, Class)>,
 }
 
-/// A reference to a structure, or to a field of a structure
+/// What a name designates
 #[derive(Debug, Clone)]
-struct StructRef {
-    name: String,
-    flat: String,            // name of the lowered variable (NAME__f1__f2)
-    subscript: String,       // subscript of an array of structures ("[i]")
-    whole: Option<String>,   // structure type if it designates a whole structure
-    members: usize,          // index of the first '.'
-    end: usize,              // index after the reference
+struct VarInfo {
+    ty: String,
+    count: Option<usize>,           // array size
+    pointer: Option<Class>,         // pointer (index) to a structure of the pool
+    pool: Option<(Class, usize)>,   // structure stored in a pool, at this offset
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +126,42 @@ enum Init {
     Value(String),
     List(Vec<Init>),
 }
+
+/// Piece of an index expression: text, or a range of source tokens (the
+/// content of a subscript) that is lowered when the expression is written
+#[derive(Debug, Clone)]
+enum Piece {
+    Text(String),
+    Raw(usize, usize),
+}
+
+/// A reference to a structure or to a field of a structure
+#[derive(Debug, Clone)]
+struct StructRef {
+    flat: String,                 // lowered variable (NAME__f1__f2, or pool field)
+    sub: Option<Vec<Piece>>,      // its subscript
+    whole: Option<String>,        // structure type if it designates a whole structure
+    address: Option<Vec<Piece>>,  // index of the structure in its pool
+    decay: Option<usize>,         // pooled array used as a value: index of its first element
+    end: usize,                   // index after the reference
+}
+
+#[derive(Debug, Clone)]
+struct PoolInstance {
+    key: (usize, String),
+    count: Option<usize>,
+    values: Option<Vec<Vec<String>>>,
+}
+
+#[derive(Debug, Clone)]
+struct Pool {
+    leaves: Vec<Leaf>,
+    instances: Vec<PoolInstance>,
+    offsets: HashMap<(usize, String), usize>,
+    size: usize,
+}
+
+const GLOBAL: usize = usize::MAX;
 
 const PUNCT3: [&str; 3] = ["<<=", ">>=", "..."];
 const PUNCT2: [&str; 19] = [
@@ -205,14 +263,79 @@ fn is_qualifier(t: &str) -> bool {
     ) || (t.starts_with("bank") && t.len() > 4 && t[4..].chars().all(|c| c.is_ascii_digit()))
 }
 
+fn pool_name(ty: &str, class: Class) -> String {
+    match class {
+        Class::Ram => ty.to_string(),
+        Class::Rom => format!("{}__rom", ty),
+    }
+}
+
+fn is_memory_qualifier(t: &str) -> bool {
+    is_qualifier(t) && !matches!(t, "const" | "static" | "extern")
+}
+
+/// Struct types used through pointers (struct NAME *, or TYPEDEF *)
+fn pooled_types(tokens: &[Token]) -> HashSet<String> {
+    let sig: Vec<&Token> = tokens.iter().filter(|t| t.kind != Kind::Space).collect();
+    let mut typedefs = HashMap::<String, String>::new();
+    let mut i = 0;
+    while i < sig.len() {
+        if sig[i].text == "typedef" && i + 1 < sig.len() && sig[i + 1].text == "struct" {
+            let mut k = i + 2;
+            let mut tag = None;
+            if k < sig.len() && sig[k].kind == Kind::Ident {
+                tag = Some(sig[k].text.clone());
+                k += 1;
+            }
+            if k < sig.len() && sig[k].text == "{" {
+                let mut depth = 0;
+                while k < sig.len() {
+                    if sig[k].text == "{" {
+                        depth += 1;
+                    } else if sig[k].text == "}" {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                k += 1;
+            }
+            if k < sig.len() && sig[k].kind == Kind::Ident {
+                let name = sig[k].text.clone();
+                typedefs.insert(name.clone(), tag.unwrap_or(name));
+            }
+        }
+        i += 1;
+    }
+    let mut pooled = HashSet::new();
+    for i in 0..sig.len().saturating_sub(1) {
+        if sig[i].text == "struct" && i + 2 < sig.len() && sig[i + 1].kind == Kind::Ident && sig[i + 2].text == "*" {
+            pooled.insert(sig[i + 1].text.clone());
+        } else if sig[i + 1].text == "*" && i > 0 && sig[i - 1].text != "struct" {
+            if let Some(s) = typedefs.get(&sig[i].text) {
+                pooled.insert(s.clone());
+            }
+        }
+    }
+    pooled
+}
+
 struct Lowering<'a> {
     src: &'a str,
     mapped_lines: &'a MappedLines,
     tokens: Vec<Token>,
     structs: HashMap<String, StructDef>,
     typedefs: HashMap<String, String>,
-    // Structure variables, by scope (name -> (struct name, array size))
-    scopes: Vec<HashMap<String, (String, Option<usize>)>>,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    pooled: HashSet<String>,
+    pools: HashMap<(String, Class), Pool>,
+    final_pass: bool,
+    unit: usize,
+    pending_params: Option<HashMap<String, VarInfo>>,
+    // Functions returning a pointer to a structure
+    returns_pointer: HashMap<String, (String, Class)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -247,6 +370,10 @@ impl<'a> Lowering<'a> {
         self.tokens.get(i).map(|t| t.text.as_str()).unwrap_or("")
     }
 
+    fn is_ident(&self, i: usize) -> bool {
+        self.tokens.get(i).map(|t| t.kind == Kind::Ident).unwrap_or(false)
+    }
+
     fn pos(&self, i: usize) -> usize {
         self.tokens.get(i).map(|t| t.pos).unwrap_or(self.src.len())
     }
@@ -277,8 +404,7 @@ impl<'a> Lowering<'a> {
         Err(self.error(self.pos(i), &format!("Missing '{}'", close)))
     }
 
-    /// Text of tokens [a, b[ with line breaks removed (they are added back
-    /// at the end of the replacement)
+    /// Text of tokens [a, b[ on one line
     fn span(&self, a: usize, b: usize) -> String {
         let mut s = String::new();
         for t in &self.tokens[a..b.min(self.tokens.len())] {
@@ -291,6 +417,7 @@ impl<'a> Lowering<'a> {
         s.trim().to_string()
     }
 
+    /// Line breaks of tokens [a, b[ (added after a one line replacement)
     fn newlines(&self, a: usize, b: usize) -> String {
         self.tokens[a..b.min(self.tokens.len())]
             .iter()
@@ -298,7 +425,7 @@ impl<'a> Lowering<'a> {
             .collect()
     }
 
-    fn lookup(&self, name: &str) -> Option<(String, Option<usize>)> {
+    fn lookup(&self, name: &str) -> Option<VarInfo> {
         for scope in self.scopes.iter().rev() {
             if let Some(v) = scope.get(name) {
                 return Some(v.clone());
@@ -342,6 +469,14 @@ impl<'a> Lowering<'a> {
                     type_text: type_text.clone(),
                     array: f.array,
                     bytes: *bytes,
+                    pointer: None,
+                }),
+                FieldType::Pointer(s, class) => out.push(Leaf {
+                    suffix: format!("__{}", f.name),
+                    type_text: "unsigned char".into(),
+                    array: f.array,
+                    bytes: 1,
+                    pointer: Some((s.clone(), *class)),
                 }),
                 FieldType::Struct(s) => {
                     for l in self.leaves(s) {
@@ -363,9 +498,10 @@ impl<'a> Lowering<'a> {
             .sum()
     }
 
-    /// Parses a structure body starting at the '{' at index i. Returns the
-    /// definition and the index following the '}'
-    fn parse_body(&self, i: usize) -> Result<(StructDef, usize), Error> {
+    /// Parses a structure body starting at the '{' at index i. `own` is the
+    /// name of the structure being defined (for pointers to itself). Returns
+    /// the definition and the index following the '}'
+    fn parse_body(&self, i: usize, own: Option<&str>) -> Result<(StructDef, usize), Error> {
         let end = self.matching(i)?;
         let mut fields = Vec::new();
         let mut j = self.next(i + 1);
@@ -373,9 +509,25 @@ impl<'a> Lowering<'a> {
             // Field type
             let mut type_words = Vec::new();
             let mut struct_field = None;
+            let mut is_const = false;
+            while self.text(j) == "const" {
+                is_const = true;
+                j = self.next(j + 1);
+            }
             if let Some((s, k)) = self.struct_type_at(j) {
                 struct_field = Some(s);
                 j = self.next(k);
+            } else if self.text(j) == "struct" && self.is_ident(self.next(j + 1)) {
+                // Pointer to a structure not defined yet (or to itself)
+                let n = self.next(j + 1);
+                let name = self.text(n).to_string();
+                let k = self.next(n + 1);
+                if self.text(k) != "*" {
+                    return Err(self.error(self.pos(n), &format!("Unknown structure {}", name)));
+                }
+                let _ = own;
+                struct_field = Some(name);
+                j = k;
             } else {
                 while matches!(self.text(j), "signed" | "unsigned" | "char" | "short" | "int" | "const") {
                     if self.text(j) != "const" {
@@ -392,13 +544,13 @@ impl<'a> Lowering<'a> {
             loop {
                 let mut pointer = false;
                 while self.text(j) == "*" {
-                    if pointer || struct_field.is_some() {
+                    if pointer {
                         return Err(self.error(self.pos(j), "Unsupported pointer type in structure"));
                     }
                     pointer = true;
                     j = self.next(j + 1);
                 }
-                if self.tokens.get(j).map(|t| t.kind != Kind::Ident).unwrap_or(true) {
+                if !self.is_ident(j) {
                     return Err(self.error(self.pos(j), "Structure field name expected"));
                 }
                 let name = self.text(j).to_string();
@@ -412,13 +564,19 @@ impl<'a> Lowering<'a> {
                         return Err(self.error(self.pos(close), "Constant array size expected in structure"));
                     }
                     j = self.next(close + 1);
-                    if struct_field.is_some() {
+                    if struct_field.is_some() && !pointer {
                         return Err(self.error(self.pos(n), "Arrays of structures inside structures are not supported"));
                     }
                 }
-                let field_type = match &struct_field {
-                    Some(s) => FieldType::Struct(s.clone()),
-                    None => FieldType::Scalar {
+                let field_type = match (&struct_field, pointer) {
+                    (Some(s), true) => FieldType::Pointer(s.clone(), if is_const { Class::Rom } else { Class::Ram }),
+                    (Some(s), false) => {
+                        if !self.structs.contains_key(s) {
+                            return Err(self.error(self.pos(j), &format!("Unknown structure {}", s)));
+                        }
+                        FieldType::Struct(s.clone())
+                    }
+                    (None, _) => FieldType::Scalar {
                         type_text: format!("{}{}", type_words.join(" "), if pointer { " *" } else { "" }),
                         bytes: if pointer { 2 } else { base_bytes },
                     },
@@ -460,19 +618,25 @@ impl<'a> Lowering<'a> {
             }
             Ok((Init::List(items), end + 1))
         } else {
-            let mut j = i;
-            let mut depth = 0;
-            while j < self.tokens.len() {
-                match self.text(j) {
-                    "(" | "[" | "{" => depth += 1,
-                    ")" | "]" | "}" if depth > 0 => depth -= 1,
-                    "," | ";" | "}" if depth == 0 => break,
-                    _ => (),
-                }
-                j += 1;
-            }
+            let j = self.expression_end(i);
             Ok((Init::Value(self.span(i, j)), j))
         }
+    }
+
+    /// End of an expression starting at i: first ',' ';' '}' or ')' outside brackets
+    fn expression_end(&self, i: usize) -> usize {
+        let mut j = i;
+        let mut depth = 0;
+        while j < self.tokens.len() {
+            match self.text(j) {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" if depth > 0 => depth -= 1,
+                "," | ";" | "}" | ")" if depth == 0 => break,
+                _ => (),
+            }
+            j += 1;
+        }
+        j
     }
 
     /// Values of each leaf of a structure for an initializer
@@ -493,7 +657,7 @@ impl<'a> Lowering<'a> {
                     self.split_init(s, item.unwrap_or(&empty), pos, &mut sub)?;
                     out.extend(sub);
                 }
-                FieldType::Scalar { .. } => {
+                FieldType::Scalar { .. } | FieldType::Pointer(..) => {
                     let mut values = Vec::new();
                     match (f.array, item) {
                         (None, Some(Init::Value(v))) => values.push(v.clone()),
@@ -517,28 +681,161 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
-    /// Lowers a declaration of structure variables. `i` is the first token
-    /// of the declaration (first qualifier), `t` the index after the type.
-    /// Returns the replacement and the index after the ';'
+    /// Value of a pointer field initializer: 0, &name or &name[k]
+    fn pointer_init(&self, value: &str, pos: usize) -> Result<String, Error> {
+        let v: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        if v.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(v);
+        }
+        if let Some(rest) = v.strip_prefix('&') {
+            let (name, index) = match rest.find('[') {
+                Some(b) if rest.ends_with(']') => (&rest[..b], rest[b + 1..rest.len() - 1].parse::<usize>().ok()),
+                _ => (rest, Some(0)),
+            };
+            if let Some(k) = index {
+                if !self.final_pass {
+                    return Ok("0".into());
+                }
+                for pool in self.pools.values() {
+                    let found = pool
+                        .offsets
+                        .get(&(self.unit, name.to_string()))
+                        .or_else(|| pool.offsets.get(&(GLOBAL, name.to_string())));
+                    if let Some(off) = found {
+                        return Ok((off + k).to_string());
+                    }
+                }
+            }
+        }
+        Err(self.error(pos, &format!("Unsupported pointer initializer '{}' (use 0, &name or &name[constant])", value)))
+    }
+
+    /// Lowers a parameter list starting at the '(' at index `open`. Returns
+    /// the replacement (on one line), the index after the ')' and the scope of
+    /// the structure parameters
+    fn lower_params(&mut self, open: usize) -> Result<(String, usize, HashMap<String, VarInfo>), Error> {
+        let close = self.matching(open)?;
+        let mut params = Vec::new();
+        let mut scope = HashMap::new();
+        let mut a = self.next(open + 1);
+        let mut index = 0;
+        while a < close {
+            // [a, b[ is one parameter
+            let mut b = a;
+            let mut depth = 0;
+            while b < close {
+                match self.text(b) {
+                    "(" | "[" => depth += 1,
+                    ")" | "]" => depth -= 1,
+                    "," if depth == 0 => break,
+                    _ => (),
+                }
+                b += 1;
+            }
+            let mut j = a;
+            let mut is_const = false;
+            while self.text(j) == "const" {
+                is_const = true;
+                j = self.next(j + 1);
+            }
+            if let Some((ty, after)) = self.struct_type_at(j) {
+                let mut k = self.next(after);
+                let pointer = self.text(k) == "*";
+                if pointer {
+                    k = self.next(k + 1);
+                }
+                let name = if k < b && self.is_ident(k) {
+                    let n = self.text(k).to_string();
+                    k = self.next(k + 1);
+                    n
+                } else {
+                    format!("__arg{}", index)
+                };
+                if k < b {
+                    return Err(self.error(self.pos(k), "Unsupported structure parameter"));
+                }
+                if pointer {
+                    params.push(format!("unsigned char {}", name));
+                    scope.insert(name, VarInfo {
+                        ty,
+                        count: None,
+                        pointer: Some(if is_const { Class::Rom } else { Class::Ram }),
+                        pool: None,
+                    });
+                } else {
+                    let leaves = self.leaves(&ty);
+                    if leaves.iter().any(|l| l.array.is_some()) {
+                        return Err(self.error(self.pos(j), "Structures with array fields can't be passed by value"));
+                    }
+                    for l in &leaves {
+                        params.push(format!("{} {}{}", l.type_text, name, l.suffix));
+                    }
+                    scope.insert(name, VarInfo { ty, count: None, pointer: None, pool: None });
+                }
+            } else {
+                params.push(self.span(a, b));
+            }
+            index += 1;
+            a = if b < close { self.next(b + 1) } else { close };
+        }
+        let text = format!("({})", params.join(", "));
+        Ok((text, close + 1, scope))
+    }
+
+    /// Lowers a declaration of structure variables (or of pointers to
+    /// structures). `i` is the first token of the declaration (first
+    /// qualifier), `t` the index after the type. Returns the replacement and
+    /// the index after the declaration
     fn lower_declaration(&mut self, i: usize, t: usize, struct_name: &str) -> Result<(String, usize), Error> {
         let prefix = self.span(i, self.type_start(i));
+        let words: Vec<String> = prefix
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .map(|s| s.to_string())
+            .collect();
+        let is_const = words.iter().any(|w| w == "const");
+        let is_static = words.iter().any(|w| w == "static");
+        let is_extern = words.iter().any(|w| w == "extern");
+        let memory = words.iter().any(|w| is_memory_qualifier(w));
+        let top_level = self.scopes.len() == 1;
+        let prefix_no_const = words
+            .iter()
+            .filter(|w| *w != "const")
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut out = String::new();
         let mut j = self.next(t);
         let leaves = self.leaves(struct_name);
         loop {
-            if self.text(j) == "*" {
-                return Err(self.error(self.pos(j), "Pointers to structures are not supported (use an index)"));
+            let pointer = self.text(j) == "*";
+            if pointer {
+                j = self.next(j + 1);
             }
-            if self.tokens.get(j).map(|t| t.kind != Kind::Ident).unwrap_or(true) {
+            if !self.is_ident(j) {
                 return Err(self.error(self.pos(j), "Variable name expected"));
             }
             let var = self.text(j).to_string();
             let var_pos = self.pos(j);
             j = self.next(j + 1);
             if self.text(j) == "(" {
-                return Err(self.error(var_pos, "Structures can't be returned by functions"));
+                if !pointer {
+                    return Err(self.error(var_pos, "Structures can't be returned by functions (return a pointer)"));
+                }
+                if !top_level {
+                    return Err(self.error(var_pos, "Unexpected function declaration"));
+                }
+                // Function returning a pointer to a structure
+                self.returns_pointer.insert(
+                    var.clone(),
+                    (struct_name.to_string(), if is_const { Class::Rom } else { Class::Ram }),
+                );
+                let (params, end, scope) = self.lower_params(j)?;
+                self.pending_params = Some(scope);
+                out.push_str(&format!("{} unsigned char {}{}", prefix, var, params).trim_start().to_string());
+                return Ok((out, end));
             }
             let mut count: Option<Option<usize>> = None; // Some(None): []
+            let mut subscript_start = j;
             if self.text(j) == "[" {
                 let n = self.next(j + 1);
                 if self.text(n) == "]" {
@@ -552,68 +849,154 @@ impl<'a> Lowering<'a> {
                     }
                     j = self.next(close + 1);
                 }
+            } else {
+                subscript_start = 0;
             }
-            let mut values: Option<Vec<Vec<String>>> = None;
-            if self.text(j) == "=" {
-                let (init, k) = self.parse_init(j + 1)?;
-                let mut per_leaf: Vec<Vec<String>> = vec![Vec::new(); leaves.len()];
-                match count {
-                    None => {
-                        let mut v = Vec::new();
-                        self.split_init(struct_name, &init, var_pos, &mut v)?;
-                        per_leaf = v;
-                    }
-                    Some(n) => {
-                        let items = match &init {
-                            Init::List(items) => items.clone(),
-                            _ => return Err(self.error(var_pos, "Array initializer must be enclosed in braces")),
-                        };
-                        let n = n.unwrap_or(items.len());
-                        if items.len() > n {
-                            return Err(self.error(var_pos, "Too many values in array initializer"));
-                        }
-                        count = Some(Some(n));
-                        for e in 0..n {
-                            let empty = Init::List(Vec::new());
-                            let mut v = Vec::new();
-                            self.split_init(struct_name, items.get(e).unwrap_or(&empty), var_pos, &mut v)?;
-                            for (l, vals) in v.into_iter().enumerate() {
-                                per_leaf[l].extend(vals);
-                            }
-                        }
+            let _ = subscript_start;
+
+            if pointer {
+                // Pointer to a structure: an index in the pool of the structure type
+                let class = if is_const { Class::Rom } else { Class::Ram };
+                let mut decl = format!("{} unsigned char {}", prefix_no_const, var);
+                if let Some(n) = count {
+                    match n {
+                        Some(n) => decl.push_str(&format!("[{}]", n)),
+                        None => return Err(self.error(var_pos, "Array size expected")),
                     }
                 }
-                values = Some(per_leaf);
-                j = self.next(k);
-            }
-            let count = match count {
-                Some(None) => return Err(self.error(var_pos, "Array size or initializer expected")),
-                Some(Some(n)) => Some(n),
-                None => None,
-            };
-            if count.is_some() && leaves.iter().any(|l| l.array.is_some()) {
-                return Err(self.error(var_pos, "Arrays of structures with array fields are not supported"));
-            }
-            for (l, leaf) in leaves.iter().enumerate() {
-                let size = count.or(leaf.array);
-                let mut decl = format!("{} {} {}{}", prefix, leaf.type_text, var, leaf.suffix);
-                if let Some(n) = size {
-                    decl.push_str(&format!("[{}]", n));
-                }
-                if let Some(v) = &values {
-                    if size.is_some() {
-                        decl.push_str(&format!(" = {{{}}}", v[l].join(", ")));
-                    } else {
-                        decl.push_str(&format!(" = {}", v[l][0]));
-                    }
+                if self.text(j) == "=" {
+                    let start = self.next(j + 1);
+                    let end = self.expression_end(start);
+                    let value = self.run_range(start, end)?.replace('\n', " ");
+                    decl.push_str(&format!(" = {}", value.trim()));
+                    j = self.next(end);
                 }
                 decl.push_str("; ");
                 out.push_str(decl.trim_start());
+                self.scopes.last_mut().unwrap().insert(var, VarInfo {
+                    ty: struct_name.to_string(),
+                    count: count.flatten(),
+                    pointer: Some(class),
+                    pool: None,
+                });
+            } else {
+                let mut values: Option<Vec<Vec<String>>> = None;
+                if self.text(j) == "=" {
+                    let (init, k) = self.parse_init(j + 1)?;
+                    let mut per_leaf: Vec<Vec<String>> = vec![Vec::new(); leaves.len()];
+                    match count {
+                        None => {
+                            let mut v = Vec::new();
+                            self.split_init(struct_name, &init, var_pos, &mut v)?;
+                            per_leaf = v;
+                        }
+                        Some(n) => {
+                            let items = match &init {
+                                Init::List(items) => items.clone(),
+                                _ => return Err(self.error(var_pos, "Array initializer must be enclosed in braces")),
+                            };
+                            let n = n.unwrap_or(items.len());
+                            if items.len() > n {
+                                return Err(self.error(var_pos, "Too many values in array initializer"));
+                            }
+                            count = Some(Some(n));
+                            for e in 0..n {
+                                let empty = Init::List(Vec::new());
+                                let mut v = Vec::new();
+                                self.split_init(struct_name, items.get(e).unwrap_or(&empty), var_pos, &mut v)?;
+                                for (l, vals) in v.into_iter().enumerate() {
+                                    per_leaf[l].extend(vals);
+                                }
+                            }
+                        }
+                    }
+                    values = Some(per_leaf);
+                    j = self.next(k);
+                }
+                let count = match count {
+                    Some(None) => {
+                        if !is_extern {
+                            return Err(self.error(var_pos, "Array size or initializer expected"));
+                        }
+                        Some(0)
+                    }
+                    Some(Some(n)) => Some(n),
+                    None => None,
+                };
+                if count.is_some() && leaves.iter().any(|l| l.array.is_some()) {
+                    return Err(self.error(var_pos, "Arrays of structures with array fields are not supported"));
+                }
+                let pooled = self.pooled.contains(struct_name) && top_level && !memory;
+                if pooled {
+                    // Stored in the pool of its type
+                    let class = if is_const { Class::Rom } else { Class::Ram };
+                    if leaves.iter().any(|l| l.array.is_some()) {
+                        return Err(self.error(var_pos, "Structures used through pointers can't have array fields"));
+                    }
+                    let key = (if is_static { self.unit } else { GLOBAL }, var.clone());
+                    if !is_extern {
+                        if class == Class::Ram && values.is_some() {
+                            return Err(self.error(var_pos, "Non constant global structure can't be statically initialized"));
+                        }
+                        if class == Class::Rom && values.is_none() {
+                            return Err(self.error(var_pos, "Constant structure without initializer"));
+                        }
+                    }
+                    let pool = self
+                        .pools
+                        .entry((struct_name.to_string(), class))
+                        .or_insert(Pool { leaves: leaves.clone(), instances: Vec::new(), offsets: HashMap::new(), size: 0 });
+                    let offset = if self.final_pass {
+                        match pool.offsets.get(&key).or_else(|| pool.offsets.get(&(GLOBAL, var.clone()))) {
+                            Some(o) => *o,
+                            None => return Err(self.error(var_pos, &format!("Structure {} declared but not defined", var))),
+                        }
+                    } else {
+                        if !is_extern && !pool.instances.iter().any(|x| x.key == key) {
+                            pool.instances.push(PoolInstance { key: key.clone(), count, values: values.clone() });
+                        }
+                        0
+                    };
+                    self.scopes.last_mut().unwrap().insert(var, VarInfo {
+                        ty: struct_name.to_string(),
+                        count,
+                        pointer: None,
+                        pool: Some((class, offset)),
+                    });
+                } else {
+                    for (l, leaf) in leaves.iter().enumerate() {
+                        let size = count.or(leaf.array);
+                        let mut decl = format!("{} {} {}{}", prefix, leaf.type_text, var, leaf.suffix);
+                        if let Some(n) = size {
+                            if n > 0 {
+                                decl.push_str(&format!("[{}]", n));
+                            } else {
+                                decl.push_str("[]");
+                            }
+                        }
+                        if let Some(v) = &values {
+                            let vals: Vec<String> = if leaf.pointer.is_some() {
+                                v[l].iter().map(|x| self.pointer_init(x, var_pos)).collect::<Result<_, _>>()?
+                            } else {
+                                v[l].clone()
+                            };
+                            if size.is_some() {
+                                decl.push_str(&format!(" = {{{}}}", vals.join(", ")));
+                            } else {
+                                decl.push_str(&format!(" = {}", vals[0]));
+                            }
+                        }
+                        decl.push_str("; ");
+                        out.push_str(decl.trim_start());
+                    }
+                    self.scopes.last_mut().unwrap().insert(var, VarInfo {
+                        ty: struct_name.to_string(),
+                        count,
+                        pointer: None,
+                        pool: None,
+                    });
+                }
             }
-            self.scopes
-                .last_mut()
-                .unwrap()
-                .insert(var, (struct_name.to_string(), count));
             match self.text(j) {
                 "," => j = self.next(j + 1),
                 ";" => return Ok((out, j + 1)),
@@ -636,88 +1019,227 @@ impl<'a> Lowering<'a> {
         j
     }
 
-    /// Parses an lvalue NAME or NAME[...] at i. Returns (name, subscript text,
-    /// index after it)
-    fn lvalue(&self, i: usize) -> Option<(String, String, usize)> {
-        if self.tokens.get(i).map(|t| t.kind != Kind::Ident).unwrap_or(true) {
-            return None;
-        }
-        let name = self.text(i).to_string();
-        let j = self.next(i + 1);
-        if self.text(j) == "[" {
-            let close = self.matching(j).ok()?;
-            Some((name, self.span(j, close + 1), close + 1))
-        } else {
-            Some((name, String::new(), i + 1))
-        }
-    }
-
-    /// Reference to a structure variable starting at i:
-    /// NAME, NAME[...], NAME.f1.f2, NAME[...].f1 ...
+    /// Reference to a structure starting at i:
+    /// NAME, NAME[...], NAME.f1.f2, NAME[...].f1, P->f, P->f.g, P->next->f, *P
     fn struct_ref(&self, i: usize) -> Result<Option<StructRef>, Error> {
-        let (name, subscript, after) = match self.lvalue(i) {
-            Some(v) => v,
-            None => return Ok(None),
-        };
-        let (st, count) = match self.lookup(&name) {
+        let deref = self.text(i) == "*";
+        let id = if deref { self.next(i + 1) } else { i };
+        if !self.is_ident(id) {
+            return Ok(None);
+        }
+        let name = self.text(id).to_string();
+        let mut j = self.next(id + 1);
+        // Call of a function returning a pointer to a structure: f(...)->field
+        if !deref && self.text(j) == "(" {
+            if let Some((ty, class)) = self.returns_pointer.get(&name).cloned() {
+                let close = self.matching(j)?;
+                let a = self.next(close + 1);
+                if self.text(a) == "->" {
+                    let e = vec![Piece::Text(format!("{}(", name)), Piece::Raw(j, close), Piece::Text(")".into())];
+                    return self.fields(ty.clone(), pool_name(&ty, class), Some(e.clone()), Some(e), a, close + 1, true);
+                }
+            }
+            return Ok(None);
+        }
+        let mut raw = None;
+        let mut end = id + 1;
+        if self.text(j) == "[" {
+            let close = self.matching(j)?;
+            raw = Some((j, close));
+            end = close + 1;
+            j = self.next(close + 1);
+        }
+        let info = match self.lookup(&name) {
             Some(v) => v,
             None => {
-                let n = self.next(after);
-                if self.text(n) == "." {
-                    return Err(self.error(self.pos(i), &format!("{} is not a structure", name)));
+                if self.text(j) == "." || self.text(j) == "->" {
+                    return Err(self.error(self.pos(id), &format!("{} is not a structure", name)));
+                }
+                if deref {
+                    return Ok(None);
                 }
                 return Ok(None);
             }
         };
-        if count.is_some() && subscript.is_empty() {
-            let n = self.next(after);
-            if self.text(n) == "." || self.text(n) == "=" {
-                return Err(self.error(self.pos(i), &format!("{} is an array of structures: an index is needed", name)));
-            }
-            return Err(self.error(self.pos(i), &format!("Structure array {} used as a value", name)));
-        }
-        if count.is_none() && !subscript.is_empty() {
-            return Err(self.error(self.pos(i), &format!("{} is not an array", name)));
-        }
-        let mut current = st;
-        let mut flat = name.clone();
-        let members = self.next(after);
-        let mut j = members;
-        if self.text(j) == "->" {
-            return Err(self.error(self.pos(j), "Pointers to structures are not supported (use '.')"));
-        }
-        let mut end = after;
-        while self.text(j) == "." {
-            let f = self.next(j + 1);
-            let fname = self.text(f).to_string();
-            let field = match self.structs[&current].fields.iter().find(|x| x.name == fname) {
-                Some(x) => x.clone(),
-                None => return Err(self.error(self.pos(f), &format!("No field {} in structure {}", fname, current))),
+        let raw_piece = raw.map(|(o, c)| Piece::Raw(o, c));
+
+        let ty = info.ty.clone();
+        let flat;
+        let sub: Option<Vec<Piece>>;
+        let address: Option<Vec<Piece>>;
+        let mut arrow_ok = false;
+
+        if let Some(class) = info.pointer {
+            // Index expression of the pointed structure
+            let e: Vec<Piece> = match (info.count, &raw_piece) {
+                (Some(_), Some(r)) => vec![Piece::Text(format!("{}[", name)), r.clone(), Piece::Text("]".into())],
+                (Some(_), None) => return Ok(None), // array of pointers used as a value
+                (None, Some(r)) => vec![Piece::Text(format!("({} + (", name)), r.clone(), Piece::Text("))".into())],
+                (None, None) => vec![Piece::Text(name.clone())],
             };
-            flat.push_str("__");
-            flat.push_str(&fname);
-            end = f + 1;
-            j = self.next(f + 1);
-            match field.field_type {
-                FieldType::Struct(sub) => current = sub,
-                FieldType::Scalar { .. } => {
-                    return Ok(Some(StructRef { name, flat, subscript, whole: None, members, end }));
+            flat = pool_name(&ty, class);
+            if deref {
+                if info.count.is_none() && raw.is_some() {
+                    return Err(self.error(self.pos(i), "Unsupported dereference"));
+                }
+                return Ok(Some(StructRef {
+                    flat,
+                    sub: Some(e.clone()),
+                    whole: Some(ty),
+                    address: Some(e),
+                    decay: None,
+                    end,
+                }));
+            }
+            let pointer_element = info.count.is_none() && raw.is_some(); // p[i]
+            if self.text(j) == "->" && !pointer_element {
+                arrow_ok = true;
+            } else if !(pointer_element && self.text(j) == ".") {
+                if pointer_element {
+                    return Ok(Some(StructRef { flat, sub: Some(e.clone()), whole: Some(ty), address: Some(e), decay: None, end }));
+                }
+                return Ok(None); // pointer used as a value
+            }
+            sub = Some(e.clone());
+            address = Some(e);
+        } else {
+            if deref {
+                return Err(self.error(self.pos(i), &format!("{} is not a pointer", name)));
+            }
+            if info.count.is_some() && raw.is_none() {
+                if self.text(j) == "." || self.text(j) == "->" {
+                    return Err(self.error(self.pos(id), &format!("{} is an array of structures: an index is needed", name)));
+                }
+                if let Some((_, k)) = info.pool {
+                    return Ok(Some(StructRef { flat: name, sub: None, whole: None, address: None, decay: Some(k), end }));
+                }
+                return Err(self.error(self.pos(id), &format!("Structure array {} used as a value", name)));
+            }
+            if info.count.is_none() && raw.is_some() {
+                return Err(self.error(self.pos(id), &format!("{} is not an array", name)));
+            }
+            if self.text(j) == "->" {
+                return Err(self.error(self.pos(j), &format!("{} is not a pointer (use '.')", name)));
+            }
+            match info.pool {
+                Some((class, k)) => {
+                    flat = pool_name(&ty, class);
+                    let e = match &raw_piece {
+                        Some(r) if k == 0 => vec![r.clone()],
+                        Some(r) => vec![Piece::Text(format!("{} + (", k)), r.clone(), Piece::Text(")".into())],
+                        None => vec![Piece::Text(k.to_string())],
+                    };
+                    sub = Some(e.clone());
+                    address = Some(e);
+                }
+                None => {
+                    flat = name.clone();
+                    sub = raw_piece.map(|r| vec![r]);
+                    address = None;
                 }
             }
         }
-        Ok(Some(StructRef { name, flat, subscript, whole: Some(current), members, end }))
+
+        self.fields(ty, flat, sub, address, j, end, arrow_ok)
     }
 
-    fn run(&mut self) -> Result<String, Error> {
+    /// Follows the fields (.f, ->f) of a reference starting at token j
+    #[allow(clippy::too_many_arguments)]
+    fn fields(
+        &self,
+        mut ty: String,
+        mut flat: String,
+        mut sub: Option<Vec<Piece>>,
+        mut address: Option<Vec<Piece>>,
+        mut j: usize,
+        mut end: usize,
+        mut arrow_ok: bool,
+    ) -> Result<Option<StructRef>, Error> {
+        loop {
+            let op = self.text(j).to_string();
+            if op == "." || (op == "->" && arrow_ok) {
+                arrow_ok = false;
+                let f = self.next(j + 1);
+                let fname = self.text(f).to_string();
+                let field = match self.structs.get(&ty).and_then(|s| s.fields.iter().find(|x| x.name == fname)) {
+                    Some(x) => x.clone(),
+                    None => return Err(self.error(self.pos(f), &format!("No field {} in structure {}", fname, ty))),
+                };
+                flat.push_str("__");
+                flat.push_str(&fname);
+                address = None;
+                end = f + 1;
+                j = self.next(f + 1);
+                match field.field_type {
+                    FieldType::Struct(s) => ty = s,
+                    FieldType::Scalar { .. } => {
+                        return Ok(Some(StructRef { flat, sub, whole: None, address: None, decay: None, end }));
+                    }
+                    FieldType::Pointer(t2, c2) => {
+                        if self.text(j) == "->" {
+                            let mut e = vec![Piece::Text(flat.clone())];
+                            if let Some(s) = &sub {
+                                e.push(Piece::Text("[".into()));
+                                e.extend(s.iter().cloned());
+                                e.push(Piece::Text("]".into()));
+                            }
+                            ty = t2;
+                            flat = pool_name(&ty, c2);
+                            sub = Some(e.clone());
+                            address = Some(e);
+                            arrow_ok = true;
+                        } else {
+                            return Ok(Some(StructRef { flat, sub, whole: None, address: None, decay: None, end }));
+                        }
+                    }
+                }
+            } else if op == "->" {
+                return Err(self.error(self.pos(j), "'->' needs a pointer to a structure"));
+            } else {
+                return Ok(Some(StructRef { flat, sub, whole: Some(ty), address, decay: None, end }));
+            }
+        }
+    }
+
+    /// Writes an index expression, lowering the source subscripts it contains
+    fn render(&mut self, pieces: &[Piece]) -> Result<String, Error> {
+        let mut s = String::new();
+        for p in pieces {
+            match p {
+                Piece::Text(t) => s.push_str(t),
+                Piece::Raw(open, close) => {
+                    let inner = self.run_range(*open + 1, *close)?;
+                    s.push_str(inner.replace('\n', " ").trim());
+                }
+            }
+        }
+        Ok(s)
+    }
+
+    fn render_sub(&mut self, sub: &Option<Vec<Piece>>) -> Result<String, Error> {
+        match sub {
+            Some(p) => Ok(format!("[{}]", self.render(p)?)),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// Lowers the tokens [start, end[
+    fn run_range(&mut self, start: usize, end: usize) -> Result<String, Error> {
         let mut out = String::new();
-        let mut i = 0;
-        let mut statement_start = true;
-        while i < self.tokens.len() {
+        let mut i = start;
+        let mut statement_start = start == 0;
+        let mut last_value = false; // previous token is a value (binary operator follows)
+        let mut prev = String::new();
+        while i < end {
             let tok = self.tokens[i].clone();
             if tok.kind == Kind::Space || tok.kind == Kind::Opaque {
                 out.push_str(&tok.text);
-                if tok.kind == Kind::Opaque && tok.text.starts_with("===") {
-                    statement_start = true;
+                if tok.kind == Kind::Opaque {
+                    if tok.text.starts_with("===") {
+                        statement_start = true;
+                    } else {
+                        last_value = true;
+                    }
                 }
                 i += 1;
                 continue;
@@ -728,6 +1250,7 @@ impl<'a> Lowering<'a> {
                 self.structs.clear();
                 self.typedefs.clear();
                 self.scopes = vec![HashMap::new()];
+                self.unit += 1;
             }
 
             // struct / typedef struct definitions
@@ -740,23 +1263,28 @@ impl<'a> Lowering<'a> {
                 if self.text(j) == "struct" {
                     let mut k = self.next(j + 1);
                     let mut tag = None;
-                    if self.tokens.get(k).map(|t| t.kind == Kind::Ident).unwrap_or(false) {
+                    if self.is_ident(k) {
                         tag = Some(self.text(k).to_string());
                         k = self.next(k + 1);
                     }
                     if self.text(k) == "{" {
-                        let (def, after) = self.parse_body(k)?;
-                        let name = tag.clone().unwrap_or_else(|| format!("__anon{}", self.structs.len()));
+                        let (def, after) = self.parse_body(k, tag.as_deref())?;
+                        let mut a = self.next(after);
+                        // An anonymous typedef structure is named after its type name
+                        let name = match (&tag, typedef && self.is_ident(a)) {
+                            (Some(t), _) => t.clone(),
+                            (None, true) => self.text(a).to_string(),
+                            (None, false) => format!("__anon{}", self.structs.len()),
+                        };
                         if self.structs.contains_key(&name) {
                             return Err(self.error(tok.pos, &format!("Structure {} already defined", name)));
                         }
                         self.structs.insert(name.clone(), def);
-                        let mut a = self.next(after);
                         if typedef {
-                            let tname = self.text(a).to_string();
-                            if self.tokens.get(a).map(|t| t.kind != Kind::Ident).unwrap_or(true) {
+                            if !self.is_ident(a) {
                                 return Err(self.error(self.pos(a), "Type name expected after typedef struct"));
                             }
+                            let tname = self.text(a).to_string();
                             self.typedefs.insert(tname, name);
                             a = self.next(a + 1);
                             if self.text(a) != ";" {
@@ -771,19 +1299,15 @@ impl<'a> Lowering<'a> {
                             i = a + 1;
                             continue;
                         }
-                        // struct NAME { ... } variables; : keep "struct NAME" and lower the variables
-                        let (decl, end) = self.lower_declaration(i, after, &name)?;
+                        // struct NAME { ... } variables;
+                        let (decl, e) = self.lower_declaration(i, after, &name)?;
                         out.push_str(&decl);
-                        out.push_str(&self.newlines(i, end));
-                        i = end;
+                        out.push_str(&self.newlines(i, e));
+                        i = e;
                         continue;
                     } else if typedef {
                         if let Some(tagname) = tag {
-                            if self.structs.contains_key(&tagname) {
-                                let a = self.next(k);
-                                if self.text(a + 0) == ";" {
-                                    return Err(self.error(self.pos(a), "Type name expected"));
-                                }
+                            if self.structs.contains_key(&tagname) && self.is_ident(k) {
                                 let tname = self.text(k).to_string();
                                 self.typedefs.insert(tname, tagname);
                                 let a = self.next(k + 1);
@@ -796,17 +1320,38 @@ impl<'a> Lowering<'a> {
                 }
             }
 
-            // Declarations of structure variables
+            // Declarations of structure variables, pointers to structures, and
+            // functions returning a pointer to a structure
             if statement_start {
                 let t = self.type_start(i);
                 if let Some((name, after)) = self.struct_type_at(t) {
-                    let (decl, end) = self.lower_declaration(i, after, &name)?;
+                    let (decl, e) = self.lower_declaration(i, after, &name)?;
                     out.push_str(&decl);
-                    out.push_str(&self.newlines(i, end));
-                    i = end;
+                    out.push_str(&self.newlines(i, e));
+                    i = e;
                     statement_start = true;
+                    last_value = false;
                     continue;
                 }
+            }
+
+            // Function declarators: structure parameters
+            if self.scopes.len() == 1
+                && tok.kind == Kind::Ident
+                && !is_qualifier(&tok.text)
+                && tok.text != "sizeof"
+                && self.text(self.next(i + 1)) == "("
+            {
+                let open = self.next(i + 1);
+                let (params, e, scope) = self.lower_params(open)?;
+                self.pending_params = Some(scope);
+                out.push_str(&tok.text);
+                out.push_str(&params);
+                out.push_str(&self.newlines(i, e));
+                i = e;
+                statement_start = false;
+                last_value = true;
+                continue;
             }
 
             // sizeof(struct NAME), sizeof(typedef), sizeof(variable)
@@ -820,12 +1365,16 @@ impl<'a> Lowering<'a> {
                         if self.next(after) == close {
                             size = Some(self.struct_size(&name));
                         }
-                    } else if let Some((s, count)) = self.lookup(self.text(inner)) {
+                    } else if let Some(v) = self.lookup(self.text(inner)) {
                         let after = self.next(inner + 1);
-                        if after == close {
-                            size = Some(self.struct_size(&s) * count.unwrap_or(1));
+                        if v.pointer.is_some() {
+                            if after == close {
+                                size = Some(v.count.unwrap_or(1));
+                            }
+                        } else if after == close {
+                            size = Some(self.struct_size(&v.ty) * v.count.unwrap_or(1));
                         } else if self.text(after) == "[" && self.next(self.matching(after)? + 1) == close {
-                            size = Some(self.struct_size(&s));
+                            size = Some(self.struct_size(&v.ty));
                         }
                     }
                     if let Some(n) = size {
@@ -833,48 +1382,85 @@ impl<'a> Lowering<'a> {
                         out.push_str(&self.newlines(i, close + 1));
                         i = close + 1;
                         statement_start = false;
+                        last_value = true;
                         continue;
                     }
                 }
             }
 
-            if tok.kind == Kind::Ident {
-                if let Some(r) = self.struct_ref(i)? {
-                    match &r.whole {
-                        None => {
-                            // Member access: NAME[...].f1.f2 -> NAME__f1__f2[...]. The
-                            // member tokens are removed (line breaks kept), and the
-                            // subscript is processed normally (it can contain other
-                            // structure accesses). An array field keeps its own
-                            // subscript: NAME.f[k] -> NAME__f[k]
-                            for k in r.members..r.end {
-                                let nl = "\n".repeat(self.tokens[k].text.matches('\n').count());
-                                self.tokens[k] = Token { kind: Kind::Space, text: nl, pos: self.tokens[k].pos };
+            // &structure: index of the structure in its pool
+            if tok.text == "&" && !last_value {
+                let n = self.next(i + 1);
+                if let Some(r) = self.struct_ref(n)? {
+                    let text = if let Some(k) = r.decay {
+                        k.to_string()
+                    } else if r.whole.is_some() {
+                        match &r.address {
+                            Some(a) => format!("({})", self.render(a)?),
+                            None => {
+                                return Err(self.error(
+                                    tok.pos,
+                                    "Only the address of a global structure (in RAM or const) can be taken",
+                                ))
                             }
+                        }
+                    } else {
+                        return Err(self.error(tok.pos, "The address of a structure field can't be taken"));
+                    };
+                    out.push_str(&text);
+                    out.push_str(&self.newlines(i, r.end));
+                    i = r.end;
+                    statement_start = false;
+                    last_value = true;
+                    continue;
+                }
+            }
+
+            // References to structures: fields, whole structures, *pointer
+            if tok.kind == Kind::Ident || (tok.text == "*" && !last_value) {
+                if let Some(r) = self.struct_ref(i)? {
+                    if let Some(k) = r.decay {
+                        // Pooled array used as a value: pointer to its first element
+                        out.push_str(&k.to_string());
+                        out.push_str(&self.newlines(i, r.end));
+                        i = r.end;
+                        statement_start = false;
+                        last_value = true;
+                        continue;
+                    }
+                    match r.whole.clone() {
+                        None => {
+                            let s = self.render_sub(&r.sub)?;
                             out.push_str(&r.flat);
-                            i += 1;
+                            out.push_str(&s);
+                            out.push_str(&self.newlines(i, r.end));
+                            i = r.end;
                             statement_start = false;
+                            last_value = true;
                             continue;
                         }
                         Some(st) => {
-                            // Whole structure assignment: a = b; a[i].p = c.q; ...
-                            let eq = self.next(r.end);
-                            if statement_start && self.text(eq) == "=" {
-                                if let Some(rhs) = self.struct_ref(self.next(eq + 1))? {
+                            let after = self.next(r.end);
+                            // Whole structure assignment: a = b; *p = c[i]; ...
+                            if statement_start && self.text(after) == "=" {
+                                let rhs_start = self.next(after + 1);
+                                if let Some(rhs) = self.struct_ref(rhs_start)? {
                                     let semicolon = self.next(rhs.end);
-                                    if rhs.whole.as_ref() == Some(st) && self.text(semicolon) == ";" {
+                                    if rhs.whole.as_ref() == Some(&st) && rhs.decay.is_none() && self.text(semicolon) == ";" {
+                                        let lsub = self.render_sub(&r.sub)?;
+                                        let rsub = self.render_sub(&rhs.sub)?;
                                         let mut parts = Vec::new();
-                                        for leaf in self.leaves(st) {
+                                        for leaf in self.leaves(&st) {
                                             match leaf.array {
                                                 None => parts.push(format!(
                                                     "{}{}{} = {}{}{}",
-                                                    r.flat, leaf.suffix, r.subscript, rhs.flat, leaf.suffix, rhs.subscript
+                                                    r.flat, leaf.suffix, lsub, rhs.flat, leaf.suffix, rsub
                                                 )),
                                                 Some(k) => {
                                                     for e in 0..k {
                                                         parts.push(format!(
                                                             "{}{}{}[{}] = {}{}{}[{}]",
-                                                            r.flat, leaf.suffix, r.subscript, e, rhs.flat, leaf.suffix, rhs.subscript, e
+                                                            r.flat, leaf.suffix, lsub, e, rhs.flat, leaf.suffix, rsub, e
                                                         ));
                                                     }
                                                 }
@@ -884,34 +1470,108 @@ impl<'a> Lowering<'a> {
                                         out.push_str(&self.newlines(i, semicolon));
                                         i = semicolon;
                                         statement_start = false;
+                                        last_value = true;
                                         continue;
                                     }
                                 }
                                 return Err(self.error(tok.pos, "Only a structure of the same type can be assigned to a structure"));
                             }
-                            return Err(self.error(tok.pos, &format!("Structure {} used as a value", r.name)));
+                            // Structure passed by value: one argument per field
+                            if (prev == "(" || prev == ",") && (self.text(after) == "," || self.text(after) == ")") {
+                                let leaves = self.leaves(&st);
+                                if leaves.iter().any(|l| l.array.is_some()) {
+                                    return Err(self.error(tok.pos, "Structures with array fields can't be passed by value"));
+                                }
+                                let s = self.render_sub(&r.sub)?;
+                                let args: Vec<String> = leaves.iter().map(|l| format!("{}{}{}", r.flat, l.suffix, s)).collect();
+                                out.push_str(&args.join(", "));
+                                out.push_str(&self.newlines(i, r.end));
+                                i = r.end;
+                                statement_start = false;
+                                last_value = true;
+                                prev = "value".into();
+                                continue;
+                            }
+                            return Err(self.error(tok.pos, "Structure used as a value"));
                         }
                     }
                 }
             }
 
             if tok.text == "struct" {
-                return Err(self.error(tok.pos, "Structures can only be used in variable declarations"));
+                return Err(self.error(tok.pos, "Structures can only be used in declarations"));
             }
 
             // Scopes and statement boundaries
             match tok.text.as_str() {
-                "{" => self.scopes.push(HashMap::new()),
+                "{" => {
+                    let scope = if self.scopes.len() == 1 {
+                        self.pending_params.take().unwrap_or_default()
+                    } else {
+                        HashMap::new()
+                    };
+                    self.scopes.push(scope);
+                }
                 "}" => {
                     if self.scopes.len() > 1 {
                         self.scopes.pop();
                     }
                 }
+                ";" => {
+                    if self.scopes.len() == 1 {
+                        self.pending_params = None;
+                    }
+                }
                 _ => (),
             }
             statement_start = matches!(tok.text.as_str(), ";" | "{" | "}" | ")" | ":" | "else");
+            last_value = matches!(tok.kind, Kind::Ident | Kind::Number) || tok.text == ")" || tok.text == "]";
+            if matches!(tok.text.as_str(), "return" | "case" | "else") {
+                last_value = false;
+            }
+            prev = tok.text.clone();
             out.push_str(&tok.text);
             i += 1;
+        }
+        Ok(out)
+    }
+
+    /// Declarations of the pools, written before the program
+    fn pool_declarations(&mut self) -> Result<String, Error> {
+        let mut keys: Vec<(String, Class)> = self.pools.keys().cloned().collect();
+        keys.sort();
+        let mut out = String::new();
+        for key in keys {
+            let pool = self.pools[&key].clone();
+            if pool.size == 0 {
+                continue;
+            }
+            let base = pool_name(&key.0, key.1);
+            for (l, leaf) in pool.leaves.iter().enumerate() {
+                match key.1 {
+                    Class::Ram => out.push_str(&format!("{} {}{}[{}]; ", leaf.type_text, base, leaf.suffix, pool.size)),
+                    Class::Rom => {
+                        let mut values = vec![String::new(); pool.size];
+                        for inst in &pool.instances {
+                            let off = pool.offsets[&inst.key];
+                            let n = inst.count.unwrap_or(1);
+                            let v = inst.values.as_ref().map(|v| v[l].clone()).unwrap_or_default();
+                            for e in 0..n {
+                                let x = v.get(e).cloned().unwrap_or_else(|| "0".into());
+                                values[off + e] = if leaf.pointer.is_some() { self.pointer_init(&x, 0)? } else { x };
+                            }
+                        }
+                        out.push_str(&format!(
+                            "const {} {}{}[{}] = {{{}}}; ",
+                            leaf.type_text,
+                            base,
+                            leaf.suffix,
+                            pool.size,
+                            values.join(", ")
+                        ));
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -924,13 +1584,52 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
     if !tokens.iter().any(|t| t.kind == Kind::Ident && t.text == "struct") {
         return Ok(None);
     }
-    let mut lowering = Lowering {
+    let pooled = pooled_types(&tokens);
+    let new = |pools: HashMap<(String, Class), Pool>, final_pass: bool| Lowering {
         src,
         mapped_lines,
-        tokens,
+        tokens: tokens.clone(),
         structs: HashMap::new(),
         typedefs: HashMap::new(),
         scopes: vec![HashMap::new()],
+        pooled: pooled.clone(),
+        pools,
+        final_pass,
+        unit: 0,
+        pending_params: None,
+        returns_pointer: HashMap::new(),
     };
-    lowering.run().map(Some)
+    if pooled.is_empty() {
+        let mut lowering = new(HashMap::new(), true);
+        let n = lowering.tokens.len();
+        return lowering.run_range(0, n).map(Some);
+    }
+    // First pass: find the structures of each pool
+    let mut first = new(HashMap::new(), false);
+    let n = first.tokens.len();
+    first.run_range(0, n)?;
+    let mut pools = first.pools;
+    // Arrays first (offset 0 for the first one: faster access), then single structures
+    for pool in pools.values_mut() {
+        let mut offset = 0;
+        let mut order: Vec<usize> = (0..pool.instances.len()).collect();
+        order.sort_by_key(|&k| (pool.instances[k].count.is_none(), k));
+        for k in order {
+            let inst = &pool.instances[k];
+            pool.offsets.insert(inst.key.clone(), offset);
+            offset += inst.count.unwrap_or(1);
+        }
+        pool.size = offset;
+    }
+    if let Some(p) = pools.values().find(|p| p.size > 256) {
+        let _ = p;
+        return Err(Error::Configuration {
+            error: "A pool of structures used through pointers can't have more than 256 elements".into(),
+        });
+    }
+    // Second pass: generate the code
+    let mut second = new(pools, true);
+    let code = second.run_range(0, n)?;
+    let declarations = second.pool_declarations()?;
+    Ok(Some(declarations + &code))
 }

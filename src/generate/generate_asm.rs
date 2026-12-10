@@ -67,6 +67,8 @@ impl<'a> GeneratorState<'a> {
             carry_propagation_error: false,
             saved_y: false,
             saved_x: false,
+            x_indexed: false,
+            y_indexed: false,
             uses_ccsavx: false,
             sub_output: None,
         }
@@ -644,6 +646,8 @@ impl<'a> GeneratorState<'a> {
     /// Restores the index registers saved for subscripts (Y in cctmp, X in
     /// ccsavx). Used after an assignment or at the end of a statement.
     pub(crate) fn restore_index_registers(&mut self) {
+        self.x_indexed = false;
+        self.y_indexed = false;
         if self.saved_y {
             self.asm_restore_y();
             self.saved_y = false;
@@ -662,6 +666,8 @@ impl<'a> GeneratorState<'a> {
     /// Same as restore_index_registers, but keeps the processor flags: used
     /// between a comparison and its branch instruction.
     pub(crate) fn restore_index_registers_keep_flags(&mut self) -> Result<(), Error> {
+        self.x_indexed = false;
+        self.y_indexed = false;
         if self.saved_y || self.saved_x {
             self.sasm(PHP)?;
             if self.saved_y {
