@@ -223,7 +223,9 @@ impl<'a> GeneratorState<'a> {
                                     } else {
                                         return Err(self.compiler_state.syntax_error("Banked code can only be called from bank 0 or same bank", pos));
                                     }
-                                } else if self.current_bank == 0 || self.current_bank == fixed_bank
+                                } else if self.current_bank == 0
+                                    || self.current_bank == fixed_bank
+                                    || !self.bankswitching_scheme.starts_with("SuperGame")
                                 {
                                     // Generate bankswitching call
                                     if self.bankswitching_scheme.starts_with("SuperGame") {
@@ -241,12 +243,14 @@ impl<'a> GeneratorState<'a> {
                                         )?;
                                         self.asm(JSR, &ExprType::Label(var.clone()), pos, false)?;
                                     } else {
-                                        self.asm(
-                                            JSR,
-                                            &ExprType::Label(format!("Call{}", *var)),
-                                            pos,
-                                            false,
-                                        )?;
+                                        // Call through a stub shared by the caller's bank and
+                                        // the callee's bank (see the cartridge builder)
+                                        let stub = if self.current_bank == 0 {
+                                            format!("Call{}", *var)
+                                        } else {
+                                            format!("Call{}_b{}", *var, self.current_bank)
+                                        };
+                                        self.asm(JSR, &ExprType::Label(stub), pos, false)?;
                                     }
                                 } else {
                                     return Err(self.compiler_state.syntax_error(
