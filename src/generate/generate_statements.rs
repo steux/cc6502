@@ -517,7 +517,20 @@ impl<'a> GeneratorState<'a> {
                     let left = self.generate_expr(lhs, pos, high_byte, high_byte)?;
                     let right = self.generate_expr(rhs, pos, high_byte, high_byte)?;
                     let ret = self.generate_assign(&left, &right, pos, high_byte);
-                    self.restore_index_registers();
+                    // When a 16 bits array element is assigned, the index register
+                    // must still hold its subscript for the high byte
+                    let keep_index = !high_byte
+                        && match &left {
+                            ExprType::AbsoluteX(variable) | ExprType::AbsoluteY(variable) => {
+                                let v = self.compiler_state.get_variable(variable);
+                                v.var_type == VariableType::ShortPtr
+                                    || v.var_type == VariableType::CharPtrPtr
+                            }
+                            _ => false,
+                        };
+                    if !keep_index {
+                        self.restore_index_registers();
+                    }
                     if !high_byte {
                         match left.clone() {
                             ExprType::Absolute(_, eight_bits, _) => {
@@ -541,6 +554,9 @@ impl<'a> GeneratorState<'a> {
                             }
                             _ => (),
                         };
+                    }
+                    if keep_index {
+                        self.restore_index_registers();
                     }
                     ret
                 }

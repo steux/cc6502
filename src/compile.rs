@@ -2519,6 +2519,12 @@ pub fn compile<I: BufRead, O: Write>(
     debug!("Mapped lines = {:?}", mapped_lines);
 
     let preprocessed_utf8 = std::str::from_utf8(&preprocessed)?;
+    // Structures are lowered into plain variables before parsing
+    let lowered = crate::structs::lower_structures(preprocessed_utf8, &mapped_lines)?;
+    let preprocessed_utf8: &str = match &lowered {
+        Some(s) => s.as_str(),
+        None => preprocessed_utf8,
+    };
     debug!("Preprocessed: {}", preprocessed_utf8);
 
     // Prepare the state

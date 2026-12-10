@@ -63,6 +63,7 @@ pub mod compile;
 mod cpp;
 pub mod error;
 pub mod generate;
+mod structs;
 
 extern crate pest;
 #[macro_use]
