@@ -79,6 +79,8 @@ pub struct GeneratorState<'a> {
     protected: bool,
     carry_propagation_error: bool,
     saved_y: bool,
+    saved_x: bool,
+    pub uses_ccsavx: bool,
     sub_output: Option<ExprType>,
 }
 

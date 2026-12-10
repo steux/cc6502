@@ -34,13 +34,7 @@ impl<'a> GeneratorState<'a> {
             self.generate_plusplus(&d.0, d.1, d.2)?;
         }
 
-        if self.saved_y {
-            self.asm_restore_y();
-            self.saved_y = false;
-            self.tmp_in_use = false;
-            self.flags = FlagsState::Y;
-            self.carry_flag_ok = false;
-        }
+        self.restore_index_registers();
         Ok(())
     }
 
@@ -442,6 +436,59 @@ impl<'a> GeneratorState<'a> {
         }
     }
 
+    /// Multiplication by a power of two (and division of an unsigned value by a
+    /// power of two) are compiled as shifts: returns the operand, the shift
+    /// operation and the shift count.
+    fn power_of_two_operation(&self, lhs: &Expr, op: &Operation, rhs: &Expr) -> Option<(Expr, Operation, i32)> {
+        let log2 = |e: &Expr| -> Option<i32> {
+            if let Expr::Integer(v) = e {
+                if *v > 0 && (*v & (*v - 1)) == 0 && *v <= 0x8000 {
+                    return Some(v.trailing_zeros() as i32);
+                }
+            }
+            None
+        };
+        let unsigned = |e: &Expr| -> bool {
+            match e {
+                Expr::Identifier(name, _) => {
+                    name == "X"
+                        || name == "Y"
+                        || self
+                            .compiler_state
+                            .variables
+                            .get(name)
+                            .map(|v| !v.signed)
+                            .unwrap_or(false)
+                }
+                _ => false,
+            }
+        };
+        match op {
+            Operation::Mul(assign) => {
+                if let Expr::Integer(_) = lhs {
+                    if let Expr::Integer(_) = rhs {
+                        return None; // constant folding
+                    }
+                }
+                if let Some(n) = log2(rhs) {
+                    Some((lhs.clone(), Operation::Bls(*assign), n))
+                } else if !*assign {
+                    log2(lhs).map(|n| (rhs.clone(), Operation::Bls(false), n))
+                } else {
+                    None
+                }
+            }
+            Operation::Div(assign) => {
+                if unsigned(lhs) {
+                    log2(rhs).map(|n| (lhs.clone(), Operation::Brs(*assign), n))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn generate_expr(
         &mut self,
         expr: &Expr,
@@ -452,18 +499,21 @@ impl<'a> GeneratorState<'a> {
         debug!("Expression: {:?}, high_byte: {}", expr, high_byte);
         match expr {
             Expr::Integer(i) => Ok(ExprType::Immediate(*i)),
+            Expr::BinOp { lhs, op, rhs } if self.power_of_two_operation(lhs, op, rhs).is_some() => {
+                let (operand, shift_op, n) = self.power_of_two_operation(lhs, op, rhs).unwrap();
+                let shift = Expr::BinOp {
+                    lhs: Box::new(operand),
+                    op: shift_op,
+                    rhs: Box::new(Expr::Integer(n)),
+                };
+                self.generate_expr(&shift, pos, high_byte, second_time)
+            }
             Expr::BinOp { lhs, op, rhs } => match op {
                 Operation::Assign => {
                     let left = self.generate_expr(lhs, pos, high_byte, high_byte)?;
                     let right = self.generate_expr(rhs, pos, high_byte, high_byte)?;
                     let ret = self.generate_assign(&left, &right, pos, high_byte);
-                    if self.saved_y {
-                        self.asm_restore_y();
-                        self.saved_y = false;
-                        self.tmp_in_use = false;
-                        self.flags = FlagsState::Y;
-                        self.carry_flag_ok = false;
-                    }
+                    self.restore_index_registers();
                     if !high_byte {
                         match left.clone() {
                             ExprType::Absolute(_, eight_bits, _) => {
@@ -697,6 +747,9 @@ impl<'a> GeneratorState<'a> {
                 "X" => {
                     if high_byte {
                         Ok(ExprType::Immediate(0))
+                    } else if self.saved_x {
+                        // X currently holds a subscript: its value is in ccsavx
+                        Ok(ExprType::Absolute("ccsavx".into(), true, 0))
                     } else {
                         Ok(ExprType::X)
                     }
@@ -704,6 +757,9 @@ impl<'a> GeneratorState<'a> {
                 "Y" => {
                     if high_byte {
                         Ok(ExprType::Immediate(0))
+                    } else if self.saved_y {
+                        // Y currently holds a subscript: its value is in cctmp
+                        Ok(ExprType::Absolute("cctmp".into(), true, 0))
                     } else {
                         Ok(ExprType::Y)
                     }
@@ -826,6 +882,26 @@ impl<'a> GeneratorState<'a> {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Subscript not allowed on variables", pos))
+                            } else if (tmp_in_use || self.tmp_in_use || self.saved_y)
+                                && !self.saved_x
+                                && !(v.var_type == VariableType::CharPtr
+                                    && !v.var_const
+                                    && v.size == 1)
+                                && dummy.is_some()
+                            {
+                                // Y is already used as an index: use X for this one
+                                if self.warnings.iter().any(|s| s == "all" || s == "perf") {
+                                    self.compiler_state
+                                        .warning("Performance hit. X has to be saved", pos);
+                                }
+                                self.asm_save_x(dummy.unwrap());
+                                self.asm(LDX, &sub_output, pos, false)?;
+                                if let ExprType::A(_) = sub_output {
+                                    // The subscript value moved from A to X
+                                    self.acc_in_use = false;
+                                }
+                                self.saved_x = true;
+                                Ok(ExprType::AbsoluteX(variable.into()))
                             } else if tmp_in_use || self.tmp_in_use || self.saved_y {
                                 Err(self
                                     .compiler_state
@@ -847,7 +923,27 @@ impl<'a> GeneratorState<'a> {
                             }
                         }
                         _ => {
-                            if tmp_in_use || self.tmp_in_use || self.saved_y {
+                            if (tmp_in_use || self.tmp_in_use || self.saved_y)
+                                && !self.saved_x
+                                && !(v.var_type == VariableType::CharPtr
+                                    && !v.var_const
+                                    && v.size == 1)
+                                && dummy.is_some()
+                            {
+                                // Y is already used as an index: use X for this one
+                                if self.warnings.iter().any(|s| s == "all" || s == "perf") {
+                                    self.compiler_state
+                                        .warning("Performance hit. X has to be saved", pos);
+                                }
+                                self.asm_save_x(dummy.unwrap());
+                                self.asm(LDX, &sub_output, pos, false)?;
+                                if let ExprType::A(_) = sub_output {
+                                    // The subscript value moved from A to X
+                                    self.acc_in_use = false;
+                                }
+                                self.saved_x = true;
+                                Ok(ExprType::AbsoluteX(variable.into()))
+                            } else if tmp_in_use || self.tmp_in_use || self.saved_y {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Code too complex for the compiler", pos))

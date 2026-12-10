@@ -33,6 +33,12 @@ impl<'a> GeneratorState<'a> {
         high_byte: bool,
     ) -> Result<ExprType, Error> {
         match left {
+            ExprType::X if self.saved_x => self.generate_assign(
+                &ExprType::Absolute("ccsavx".into(), true, 0),
+                right,
+                pos,
+                high_byte,
+            ),
             ExprType::X => match right {
                 ExprType::Immediate(i) => {
                     if *i > 255 || *i < -128 {
@@ -124,9 +130,14 @@ impl<'a> GeneratorState<'a> {
             },
             ExprType::Y => {
                 if self.saved_y {
-                    return Err(self
-                        .compiler_state
-                        .syntax_error("Code too complex for the compiler", pos));
+                    // Y holds a subscript and will be restored from cctmp:
+                    // assign the saved copy
+                    return self.generate_assign(
+                        &ExprType::Absolute("cctmp".into(), true, 0),
+                        right,
+                        pos,
+                        high_byte,
+                    );
                 }
                 match right {
                     ExprType::Immediate(i) => {

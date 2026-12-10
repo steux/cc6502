@@ -65,6 +65,8 @@ impl<'a> GeneratorState<'a> {
             protected: false,
             carry_propagation_error: false,
             saved_y: false,
+            saved_x: false,
+            uses_ccsavx: false,
             sub_output: None,
         }
     }
@@ -92,7 +94,8 @@ impl<'a> GeneratorState<'a> {
         let nb_bytes;
 
         let mut cycles = match mnemonic {
-            PHA | PLA => 3,
+            PHA | PLA | PHP => 3,
+            PLP => 4,
             INC | DEC => 4,
             RTS => 6,
             _ => 2,
@@ -604,6 +607,74 @@ impl<'a> GeneratorState<'a> {
             };
             code.append_asm(instruction);
         }
+    }
+
+    pub(crate) fn asm_save_x(&mut self, line: usize) {
+        self.uses_ccsavx = true;
+        if let Some(f) = &self.current_function {
+            let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+            let instruction = AsmInstruction {
+                mnemonic: STX,
+                dasm_operand: "ccsavx".into(),
+                cycles: 3,
+                cycles_alt: None,
+                nb_bytes: 2,
+                protected: false,
+            };
+            code.set(line, instruction);
+        }
+    }
+
+    pub(crate) fn asm_restore_x(&mut self) {
+        if let Some(f) = &self.current_function {
+            let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+            let instruction = AsmInstruction {
+                mnemonic: LDX,
+                dasm_operand: "ccsavx".into(),
+                cycles: 3,
+                cycles_alt: None,
+                nb_bytes: 2,
+                protected: false,
+            };
+            code.append_asm(instruction);
+        }
+    }
+
+    /// Restores the index registers saved for subscripts (Y in cctmp, X in
+    /// ccsavx). Used after an assignment or at the end of a statement.
+    pub(crate) fn restore_index_registers(&mut self) {
+        if self.saved_y {
+            self.asm_restore_y();
+            self.saved_y = false;
+            self.tmp_in_use = false;
+            self.flags = FlagsState::Y;
+            self.carry_flag_ok = false;
+        }
+        if self.saved_x {
+            self.asm_restore_x();
+            self.saved_x = false;
+            self.flags = FlagsState::X;
+            self.carry_flag_ok = false;
+        }
+    }
+
+    /// Same as restore_index_registers, but keeps the processor flags: used
+    /// between a comparison and its branch instruction.
+    pub(crate) fn restore_index_registers_keep_flags(&mut self) -> Result<(), Error> {
+        if self.saved_y || self.saved_x {
+            self.sasm(PHP)?;
+            if self.saved_y {
+                self.asm_restore_y();
+                self.saved_y = false;
+                self.tmp_in_use = false;
+            }
+            if self.saved_x {
+                self.asm_restore_x();
+                self.saved_x = false;
+            }
+            self.sasm(PLP)?;
+        }
+        Ok(())
     }
 
     // Inline code

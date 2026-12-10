@@ -2512,6 +2512,30 @@ pub fn compile<I: BufRead, O: Write>(
         },
     );
 
+    // Compiler temporaries, so that the code generator can refer to the saved
+    // copies of Y (cctmp) and X (ccsavx). Allocated by the cartridge builder.
+    for name in ["cctmp", "ccsavx"] {
+        state.variables.insert(
+            name.to_string(),
+            Variable {
+                order: state.variables.len(),
+                signed: false,
+                memory: VariableMemory::Zeropage,
+                var_const: false,
+                alignment: 1,
+                def: VariableDefinition::None,
+                var_type: VariableType::Char,
+                size: 1,
+                reversed: false,
+                scattered: None,
+                holeydma: false,
+                noholeydma: false,
+                nopagecross: false,
+                global: false,
+            },
+        );
+    }
+
     // Generate assembly code from compilation output (abstract syntax tree)
     builder(&state, output, args)?;
     Ok(())

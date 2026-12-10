@@ -160,6 +160,8 @@ impl<'a, 'b> GeneratorState<'a> {
         signed: bool,
         label: &str,
     ) -> Result<(), Error> {
+        // Subscript registers must be restored before branching
+        self.restore_index_registers_keep_flags()?;
         // Branch instruction
         match op {
             Operation::Neq => {
@@ -223,6 +225,8 @@ impl<'a, 'b> GeneratorState<'a> {
         signed: bool,
         label: &str,
     ) -> Result<(), Error> {
+        // Subscript registers must be restored before branching
+        self.restore_index_registers_keep_flags()?;
         // Branch instruction
         match op {
             Operation::Neq => {
@@ -272,6 +276,12 @@ impl<'a, 'b> GeneratorState<'a> {
         pos: usize,
         label: &str,
     ) -> Result<(), Error> {
+        if self.saved_y || self.saved_x {
+            return Err(self.compiler_state.syntax_error(
+                "Code too complex for the compiler. Please split line into several statements",
+                pos,
+            ));
+        }
         let mut f = ExprType::Nothing;
         if let ExprType::Immediate(v) = r {
             if *op == Operation::Eq {
@@ -541,11 +551,6 @@ impl<'a, 'b> GeneratorState<'a> {
                                 }
                                 _ => unreachable!(),
                             };
-                            if self.saved_y {
-                                return Err(self
-                                    .compiler_state
-                                    .syntax_error("Code too complex for the compiler. Please split line into several statements", pos));
-                            }
                             if self.carry_flag_ok {
                                 return self.generate_branch_instruction(&operator, signed, label);
                             }
@@ -741,11 +746,6 @@ impl<'a, 'b> GeneratorState<'a> {
                         self.flags = FlagsState::Unknown;
                     } else {
                         // No CMP
-                        if self.saved_y {
-                            return Err(self
-                                .compiler_state
-                                .syntax_error("Code too complex for the compiler. Please split line into several statements", pos));
-                        }
                         return self.generate_branch_instruction_alt(&operator, signed, label)
                     }
                 },
@@ -767,12 +767,6 @@ impl<'a, 'b> GeneratorState<'a> {
                 },
                 _ => return Err(self.compiler_state.syntax_error("Operation too complex for this compiler. Please introduce intermediate variables", pos))
             }
-        }
-        if self.saved_y {
-            return Err(self.compiler_state.syntax_error(
-                "Code too complex for the compiler. Please split line into several statements",
-                pos,
-            ));
         }
         self.generate_branch_instruction(&operator, signed, label)
     }
@@ -934,6 +928,7 @@ impl<'a, 'b> GeneratorState<'a> {
             if let ExprType::Tmp(_) = expr {
                 self.tmp_in_use = false;
             }
+            self.restore_index_registers_keep_flags()?;
             if negate {
                 self.asm(BEQ, &ExprType::Label(label.into()), pos, false)?;
             } else {
@@ -1018,6 +1013,7 @@ impl<'a, 'b> GeneratorState<'a> {
                 }
             }
 
+            self.restore_index_registers_keep_flags()?;
             if negate {
                 self.asm(BEQ, &ExprType::Label(label.into()), 0, false)?;
             } else {
