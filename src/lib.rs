@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023-2024 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -75,7 +76,7 @@ use clap::Parser as ClapParser;
 #[command(
     author,
     about = "A subset of C compiler for the 6502 processor",
-    long_about = "A subset of C compiler for the 6502 processor\nCopyright (C) 2023 Bruno STEUX\n\nThis program comes with ABSOLUTELY NO WARRANTY;\nThis is free software, and you are welcome to redistribute it\nunder certain conditions;"
+    long_about = "A subset of C compiler for the 6502 processor\nCopyright (C) 2023 Bruno STEUX\nCopyright (C) 2026 JCV\n\nThis program comes with ABSOLUTELY NO WARRANTY;\nThis is free software, and you are welcome to redistribute it\nunder certain conditions;"
 )]
 pub struct Args {
     /// Input file name

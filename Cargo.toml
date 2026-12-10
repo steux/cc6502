@@ -2,7 +2,7 @@
 name = "cc6502"
 version = "1.0.35"
 edition = "2021"
-authors = ["Bruno STEUX <bruno.steux@gmail.com>"]
+authors = ["Bruno STEUX <bruno.steux@gmail.com>", "JCV"]
 license = "GPL-3.0-or-later"
 description = "a library for making C compilers for the 6502 8-bits processor"
 readme = "README.md"
