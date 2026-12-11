@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -33,6 +34,14 @@ impl<'a> GeneratorState<'a> {
         high_byte: bool,
     ) -> Result<ExprType, Error> {
         match left {
+            // X is busy as a subscript right now and its real value sits in ccsavx,
+            // so the assignment goes there
+            ExprType::X if self.saved_x => self.generate_assign(
+                &ExprType::Absolute("ccsavx".into(), true, 0),
+                right,
+                pos,
+                high_byte,
+            ),
             ExprType::X => match right {
                 ExprType::Immediate(i) => {
                     if *i > 255 || *i < -128 {
@@ -124,9 +133,14 @@ impl<'a> GeneratorState<'a> {
             },
             ExprType::Y => {
                 if self.saved_y {
-                    return Err(self
-                        .compiler_state
-                        .syntax_error("Code too complex for the compiler", pos));
+                    // Y holds a subscript and will be restored from cctmp:
+                    // assign the saved copy
+                    return self.generate_assign(
+                        &ExprType::Absolute("cctmp".into(), true, 0),
+                        right,
+                        pos,
+                        high_byte,
+                    );
                 }
                 match right {
                     ExprType::Immediate(i) => {

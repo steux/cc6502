@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023-2024 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -63,6 +64,7 @@ pub mod compile;
 mod cpp;
 pub mod error;
 pub mod generate;
+mod structs;
 
 extern crate pest;
 #[macro_use]
@@ -74,12 +76,15 @@ use clap::Parser as ClapParser;
 #[command(
     author,
     about = "A subset of C compiler for the 6502 processor",
-    long_about = "A subset of C compiler for the 6502 processor\nCopyright (C) 2023 Bruno STEUX\n\nThis program comes with ABSOLUTELY NO WARRANTY;\nThis is free software, and you are welcome to redistribute it\nunder certain conditions;"
+    long_about = "A subset of C compiler for the 6502 processor\nCopyright (C) 2023 Bruno STEUX\nCopyright (C) 2026 JCV\n\nThis program comes with ABSOLUTELY NO WARRANTY;\nThis is free software, and you are welcome to redistribute it\nunder certain conditions;"
 )]
 pub struct Args {
     /// Input file name
     #[arg(default_value = "stdin")]
     pub input: String,
+
+    /// Additional input files, compiled with the first one into the same program
+    pub more_inputs: Vec<String>,
 
     /// Preprocessor definitions
     #[arg(short = 'D')]
@@ -145,6 +150,7 @@ mod tests {
     fn sargs(optimization_level: u8) -> Args {
         Args {
             input: "string".to_string(),
+            more_inputs: Vec::new(),
             output: "string".to_string(),
             include_directories: Vec::new(),
             defines: Vec::new(),

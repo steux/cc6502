@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -79,6 +80,16 @@ pub struct GeneratorState<'a> {
     protected: bool,
     carry_propagation_error: bool,
     saved_y: bool,
+    // X was stored in ccsavx because a subscript needed the register
+    // (same idea as saved_y / cctmp for Y)
+    saved_x: bool,
+    // X or Y is the subscript of an operand still to be used
+    x_indexed: bool,
+    y_indexed: bool,
+    // tells the cartridge builder to reserve ccsavx, only if somebody used it
+    pub uses_ccsavx: bool,
+    // CDFJ: constants read from ROM instead of LDA #n, by bank (values in order)
+    pub cdfj_constants: HashMap<u32, Vec<String>>,
     sub_output: Option<ExprType>,
 }
 
