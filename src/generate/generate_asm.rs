@@ -713,7 +713,10 @@ impl<'a> GeneratorState<'a> {
 
     /// True if the code of the function ends with an unconditional jump
     pub fn function_ends_with_jump(&self, f: &str) -> bool {
-        self.functions_code.get(f).map(|c| c.ends_with_jump()).unwrap_or(false)
+        self.functions_code
+            .get(f)
+            .map(|c| c.ends_with_jump())
+            .unwrap_or(false)
     }
 
     pub fn write_function(&mut self, f: &str) -> Result<usize, std::io::Error> {
@@ -748,7 +751,12 @@ impl<'a> GeneratorState<'a> {
     /// CDFJ: constants loaded in A are read from a pool of constants stored
     /// in the bank of the function (one byte per distinct value: CDFJ_K<bank>_<n>)
     pub fn cdfj_protect_immediate_loads(&mut self, f: &str) -> u32 {
-        let bank = self.compiler_state.functions.get(f).map(|x| x.bank).unwrap_or(0);
+        let bank = self
+            .compiler_state
+            .functions
+            .get(f)
+            .map(|x| x.bank)
+            .unwrap_or(0);
         let pool = self.cdfj_constants.entry(bank).or_default();
         let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
         let nb = code.cdfj_protect_immediate_loads(&mut |value: &str| {
@@ -764,7 +772,10 @@ impl<'a> GeneratorState<'a> {
             format!("CDFJ_K{}_{}", bank, n)
         });
         if nb > 0 {
-            info!("#{} immediate loads protected against CDFJ fast fetch in function {}", nb, f);
+            info!(
+                "#{} immediate loads protected against CDFJ fast fetch in function {}",
+                nb, f
+            );
         }
         nb
     }

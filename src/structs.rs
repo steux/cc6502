@@ -127,9 +127,9 @@ struct Leaf {
 #[derive(Debug, Clone)]
 struct VarInfo {
     ty: String,
-    count: Option<usize>,           // array size
-    pointer: Option<Class>,         // pointer (index) to a structure of the pool
-    pool: Option<(Class, usize)>,   // structure stored in a pool, at this offset
+    count: Option<usize>,         // array size
+    pointer: Option<Class>,       // pointer (index) to a structure of the pool
+    pool: Option<(Class, usize)>, // structure stored in a pool, at this offset
 }
 
 #[derive(Debug, Clone)]
@@ -151,13 +151,13 @@ enum Piece {
 /// A reference to a structure or to a field of a structure
 #[derive(Debug, Clone)]
 struct StructRef {
-    flat: String,                 // lowered variable (NAME__f1__f2, or pool field)
-    sub: Option<Vec<Piece>>,      // its subscript
-    whole: Option<String>,        // structure type if it designates a whole structure
-    address: Option<Vec<Piece>>,  // index of the structure in its pool
-    decay: Option<usize>,         // pooled array used as a value: index of its first element
-    end: usize,                   // index after the reference
-    call: Option<Vec<Piece>>,     // call of a function returning a structure, made before reading
+    flat: String,                // lowered variable (NAME__f1__f2, or pool field)
+    sub: Option<Vec<Piece>>,     // its subscript
+    whole: Option<String>,       // structure type if it designates a whole structure
+    address: Option<Vec<Piece>>, // index of the structure in its pool
+    decay: Option<usize>,        // pooled array used as a value: index of its first element
+    end: usize,                  // index after the reference
+    call: Option<Vec<Piece>>,    // call of a function returning a structure, made before reading
 }
 
 #[derive(Debug, Clone)]
@@ -186,8 +186,8 @@ const GLOBAL: usize = usize::MAX;
 // longest punctuators first, otherwise `<<=` comes out as `<<` and `=`
 const PUNCT3: [&str; 3] = ["<<=", ">>=", "..."];
 const PUNCT2: [&str; 19] = [
-    "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=",
-    "&=", "|=", "^=", "%=",
+    "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "&=",
+    "|=", "^=", "%=",
 ];
 
 // A tiny C tokenizer. It doesn't need to be clever: the real parser runs later on
@@ -216,12 +216,16 @@ fn tokenize(src: &str) -> Vec<Token> {
             }
             kind = Kind::Space;
         } else if c.is_ascii_alphabetic() || c == '_' {
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+            {
                 i += 1;
             }
             kind = Kind::Ident;
         } else if c.is_ascii_digit() {
-            while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len()
+                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+            {
                 i += 1;
             }
             kind = Kind::Number;
@@ -341,7 +345,11 @@ fn pooled_types(tokens: &[Token]) -> HashSet<String> {
     }
     let mut pooled = HashSet::new();
     for i in 0..sig.len().saturating_sub(1) {
-        if sig[i].text == "struct" && i + 2 < sig.len() && sig[i + 1].kind == Kind::Ident && sig[i + 2].text == "*" {
+        if sig[i].text == "struct"
+            && i + 2 < sig.len()
+            && sig[i + 1].kind == Kind::Ident
+            && sig[i + 2].text == "*"
+        {
             pooled.insert(sig[i + 1].text.clone());
         } else if sig[i + 1].text == "*" && i > 0 && sig[i - 1].text != "struct" {
             if let Some(s) = typedefs.get(&sig[i].text) {
@@ -408,7 +416,10 @@ impl<'a> Lowering<'a> {
     }
 
     fn is_ident(&self, i: usize) -> bool {
-        self.tokens.get(i).map(|t| t.kind == Kind::Ident).unwrap_or(false)
+        self.tokens
+            .get(i)
+            .map(|t| t.kind == Kind::Ident)
+            .unwrap_or(false)
     }
 
     fn pos(&self, i: usize) -> usize {
@@ -566,23 +577,35 @@ impl<'a> Lowering<'a> {
                 struct_field = Some(name);
                 j = k;
             } else {
-                while matches!(self.text(j), "signed" | "unsigned" | "char" | "short" | "int" | "const") {
+                while matches!(
+                    self.text(j),
+                    "signed" | "unsigned" | "char" | "short" | "int" | "const"
+                ) {
                     if self.text(j) != "const" {
                         type_words.push(self.text(j).to_string());
                     }
                     j = self.next(j + 1);
                 }
                 if type_words.is_empty() {
-                    return Err(self.error(self.pos(j), &format!("Unsupported structure field type '{}'", self.text(j))));
+                    return Err(self.error(
+                        self.pos(j),
+                        &format!("Unsupported structure field type '{}'", self.text(j)),
+                    ));
                 }
             }
-            let base_bytes = if type_words.iter().any(|w| w == "short" || w == "int") { 2 } else { 1 };
+            let base_bytes = if type_words.iter().any(|w| w == "short" || w == "int") {
+                2
+            } else {
+                1
+            };
             // Declarators
             loop {
                 let mut pointer = false;
                 while self.text(j) == "*" {
                     if pointer {
-                        return Err(self.error(self.pos(j), "Unsupported pointer type in structure"));
+                        return Err(
+                            self.error(self.pos(j), "Unsupported pointer type in structure")
+                        );
                     }
                     pointer = true;
                     j = self.next(j + 1);
@@ -598,30 +621,49 @@ impl<'a> Lowering<'a> {
                     array = Some(self.parse_number(n)?);
                     let close = self.next(n + 1);
                     if self.text(close) != "]" {
-                        return Err(self.error(self.pos(close), "Constant array size expected in structure"));
+                        return Err(self
+                            .error(self.pos(close), "Constant array size expected in structure"));
                     }
                     j = self.next(close + 1);
                     if struct_field.is_some() && !pointer {
-                        return Err(self.error(self.pos(n), "Arrays of structures inside structures are not supported"));
+                        return Err(self.error(
+                            self.pos(n),
+                            "Arrays of structures inside structures are not supported",
+                        ));
                     }
                 }
                 let field_type = match (&struct_field, pointer) {
-                    (Some(s), true) => FieldType::Pointer(s.clone(), if is_const { Class::Rom } else { Class::Ram }),
+                    (Some(s), true) => FieldType::Pointer(
+                        s.clone(),
+                        if is_const { Class::Rom } else { Class::Ram },
+                    ),
                     (Some(s), false) => {
                         if !self.structs.contains_key(s) {
-                            return Err(self.error(self.pos(j), &format!("Unknown structure {}", s)));
+                            return Err(
+                                self.error(self.pos(j), &format!("Unknown structure {}", s))
+                            );
                         }
                         FieldType::Struct(s.clone())
                     }
                     (None, _) => FieldType::Scalar {
-                        type_text: format!("{}{}", type_words.join(" "), if pointer { " *" } else { "" }),
+                        type_text: format!(
+                            "{}{}",
+                            type_words.join(" "),
+                            if pointer { " *" } else { "" }
+                        ),
                         bytes: if pointer { 2 } else { base_bytes },
                     },
                 };
                 if fields.iter().any(|f: &Field| f.name == name) {
-                    return Err(self.error(self.pos(j), &format!("Duplicate structure field {}", name)));
+                    return Err(
+                        self.error(self.pos(j), &format!("Duplicate structure field {}", name))
+                    );
                 }
-                fields.push(Field { name, field_type, array });
+                fields.push(Field {
+                    name,
+                    field_type,
+                    array,
+                });
                 match self.text(j) {
                     "," => j = self.next(j + 1),
                     ";" => {
@@ -677,10 +719,18 @@ impl<'a> Lowering<'a> {
     }
 
     /// Values of each leaf of a structure for an initializer
-    fn split_init(&self, name: &str, init: &Init, pos: usize, out: &mut Vec<Vec<String>>) -> Result<(), Error> {
+    fn split_init(
+        &self,
+        name: &str,
+        init: &Init,
+        pos: usize,
+        out: &mut Vec<Vec<String>>,
+    ) -> Result<(), Error> {
         let items = match init {
             Init::List(items) => items.clone(),
-            Init::Value(_) => return Err(self.error(pos, "Structure initializer must be enclosed in braces")),
+            Init::Value(_) => {
+                return Err(self.error(pos, "Structure initializer must be enclosed in braces"))
+            }
         };
         if items.len() > self.structs[name].fields.len() {
             return Err(self.error(pos, "Too many values in structure initializer"));
@@ -709,7 +759,11 @@ impl<'a> Lowering<'a> {
                             }
                         }
                         (Some(n), None) => values.extend((0..n).map(|_| "0".to_string())),
-                        _ => return Err(self.error(pos, &format!("Bad initializer for field {}", f.name))),
+                        _ => {
+                            return Err(
+                                self.error(pos, &format!("Bad initializer for field {}", f.name))
+                            )
+                        }
                     }
                     out.push(values);
                 }
@@ -729,7 +783,10 @@ impl<'a> Lowering<'a> {
         }
         if let Some(rest) = v.strip_prefix('&') {
             let (name, index) = match rest.find('[') {
-                Some(b) if rest.ends_with(']') => (&rest[..b], rest[b + 1..rest.len() - 1].parse::<usize>().ok()),
+                Some(b) if rest.ends_with(']') => (
+                    &rest[..b],
+                    rest[b + 1..rest.len() - 1].parse::<usize>().ok(),
+                ),
                 _ => (rest, Some(0)),
             };
             if let Some(k) = index {
@@ -747,13 +804,22 @@ impl<'a> Lowering<'a> {
                 }
             }
         }
-        Err(self.error(pos, &format!("Unsupported pointer initializer '{}' (use 0, &name or &name[constant])", value)))
+        Err(self.error(
+            pos,
+            &format!(
+                "Unsupported pointer initializer '{}' (use 0, &name or &name[constant])",
+                value
+            ),
+        ))
     }
 
     /// Lowers a parameter list starting at the '(' at index `open`. Returns
     /// the replacement (on one line), the index after the ')' and the scope of
     /// the structure parameters
-    fn lower_params(&mut self, open: usize) -> Result<(String, usize, HashMap<String, VarInfo>), Error> {
+    fn lower_params(
+        &mut self,
+        open: usize,
+    ) -> Result<(String, usize, HashMap<String, VarInfo>), Error> {
         let close = self.matching(open)?;
         let mut params = Vec::new();
         let mut scope = HashMap::new();
@@ -796,21 +862,35 @@ impl<'a> Lowering<'a> {
                 }
                 if pointer {
                     params.push(format!("unsigned char {}", name));
-                    scope.insert(name, VarInfo {
-                        ty,
-                        count: None,
-                        pointer: Some(if is_const { Class::Rom } else { Class::Ram }),
-                        pool: None,
-                    });
+                    scope.insert(
+                        name,
+                        VarInfo {
+                            ty,
+                            count: None,
+                            pointer: Some(if is_const { Class::Rom } else { Class::Ram }),
+                            pool: None,
+                        },
+                    );
                 } else {
                     let leaves = self.leaves(&ty);
                     if leaves.iter().any(|l| l.array.is_some()) {
-                        return Err(self.error(self.pos(j), "Structures with array fields can't be passed by value"));
+                        return Err(self.error(
+                            self.pos(j),
+                            "Structures with array fields can't be passed by value",
+                        ));
                     }
                     for l in &leaves {
                         params.push(format!("{} {}{}", l.type_text, name, l.suffix));
                     }
-                    scope.insert(name, VarInfo { ty, count: None, pointer: None, pool: None });
+                    scope.insert(
+                        name,
+                        VarInfo {
+                            ty,
+                            count: None,
+                            pointer: None,
+                            pool: None,
+                        },
+                    );
                 }
             } else {
                 params.push(self.span(a, b));
@@ -826,7 +906,12 @@ impl<'a> Lowering<'a> {
     /// structures). `i` is the first token of the declaration (first
     /// qualifier), `t` the index after the type. Returns the replacement and
     /// the index after the declaration
-    fn lower_declaration(&mut self, i: usize, t: usize, struct_name: &str) -> Result<(String, usize), Error> {
+    fn lower_declaration(
+        &mut self,
+        i: usize,
+        t: usize,
+        struct_name: &str,
+    ) -> Result<(String, usize), Error> {
         let prefix = self.span(i, self.type_start(i));
         let words: Vec<String> = prefix
             .split(|c: char| c.is_whitespace() || c == '(')
@@ -864,10 +949,14 @@ impl<'a> Lowering<'a> {
                 if !pointer {
                     // Function returning a structure: the structure is returned in
                     // global variables NAME__ret<field>, and the function returns void
-                    self.returns_struct.insert(var.clone(), struct_name.to_string());
+                    self.returns_struct
+                        .insert(var.clone(), struct_name.to_string());
                     let storage = if is_static { "static " } else { "" };
                     for leaf in &leaves {
-                        out.push_str(&format!("{}{} {}__ret{}", storage, leaf.type_text, var, leaf.suffix));
+                        out.push_str(&format!(
+                            "{}{} {}__ret{}",
+                            storage, leaf.type_text, var, leaf.suffix
+                        ));
                         if let Some(n) = leaf.array {
                             out.push_str(&format!("[{}]", n));
                         }
@@ -882,12 +971,15 @@ impl<'a> Lowering<'a> {
                 // Function returning a pointer to a structure
                 self.returns_pointer.insert(
                     var.clone(),
-                    (struct_name.to_string(), if is_const { Class::Rom } else { Class::Ram }),
+                    (
+                        struct_name.to_string(),
+                        if is_const { Class::Rom } else { Class::Ram },
+                    ),
                 );
                 let (params, end, scope) = self.lower_params(j)?;
                 self.pending_params = Some(scope);
                 self.pending_fn = Some(var.clone());
-                out.push_str(&format!("{} unsigned char {}{}", prefix, var, params).trim_start().to_string());
+                out.push_str(format!("{} unsigned char {}{}", prefix, var, params).trim_start());
                 return Ok((out, end));
             }
             let mut count: Option<Option<usize>> = None; // Some(None): []
@@ -929,12 +1021,15 @@ impl<'a> Lowering<'a> {
                 }
                 decl.push_str("; ");
                 out.push_str(decl.trim_start());
-                self.scopes.last_mut().unwrap().insert(var, VarInfo {
-                    ty: struct_name.to_string(),
-                    count: count.flatten(),
-                    pointer: Some(class),
-                    pool: None,
-                });
+                self.scopes.last_mut().unwrap().insert(
+                    var,
+                    VarInfo {
+                        ty: struct_name.to_string(),
+                        count: count.flatten(),
+                        pointer: Some(class),
+                        pool: None,
+                    },
+                );
             } else {
                 let mut values: Option<Vec<Vec<String>>> = None;
                 if self.text(j) == "=" {
@@ -949,17 +1044,29 @@ impl<'a> Lowering<'a> {
                         Some(n) => {
                             let items = match &init {
                                 Init::List(items) => items.clone(),
-                                _ => return Err(self.error(var_pos, "Array initializer must be enclosed in braces")),
+                                _ => {
+                                    return Err(self.error(
+                                        var_pos,
+                                        "Array initializer must be enclosed in braces",
+                                    ))
+                                }
                             };
                             let n = n.unwrap_or(items.len());
                             if items.len() > n {
-                                return Err(self.error(var_pos, "Too many values in array initializer"));
+                                return Err(
+                                    self.error(var_pos, "Too many values in array initializer")
+                                );
                             }
                             count = Some(Some(n));
                             for e in 0..n {
                                 let empty = Init::List(Vec::new());
                                 let mut v = Vec::new();
-                                self.split_init(struct_name, items.get(e).unwrap_or(&empty), var_pos, &mut v)?;
+                                self.split_init(
+                                    struct_name,
+                                    items.get(e).unwrap_or(&empty),
+                                    var_pos,
+                                    &mut v,
+                                )?;
                                 for (l, vals) in v.into_iter().enumerate() {
                                     per_leaf[l].extend(vals);
                                 }
@@ -980,49 +1087,82 @@ impl<'a> Lowering<'a> {
                     None => None,
                 };
                 if count.is_some() && leaves.iter().any(|l| l.array.is_some()) {
-                    return Err(self.error(var_pos, "Arrays of structures with array fields are not supported"));
+                    return Err(self.error(
+                        var_pos,
+                        "Arrays of structures with array fields are not supported",
+                    ));
                 }
                 let pooled = self.pooled.contains(struct_name) && top_level && !memory;
                 if pooled {
                     // Stored in the pool of its type
                     let class = if is_const { Class::Rom } else { Class::Ram };
                     if leaves.iter().any(|l| l.array.is_some()) {
-                        return Err(self.error(var_pos, "Structures used through pointers can't have array fields"));
+                        return Err(self.error(
+                            var_pos,
+                            "Structures used through pointers can't have array fields",
+                        ));
                     }
                     let key = (if is_static { self.unit } else { GLOBAL }, var.clone());
                     if !is_extern {
                         if class == Class::Ram && values.is_some() {
-                            return Err(self.error(var_pos, "Non constant global structure can't be statically initialized"));
+                            return Err(self.error(
+                                var_pos,
+                                "Non constant global structure can't be statically initialized",
+                            ));
                         }
                         if class == Class::Rom && values.is_none() {
-                            return Err(self.error(var_pos, "Constant structure without initializer"));
+                            return Err(
+                                self.error(var_pos, "Constant structure without initializer")
+                            );
                         }
                     }
                     let pool = self
                         .pools
                         .entry((struct_name.to_string(), class))
-                        .or_insert(Pool { leaves: leaves.clone(), instances: Vec::new(), offsets: HashMap::new(), size: 0 });
+                        .or_insert(Pool {
+                            leaves: leaves.clone(),
+                            instances: Vec::new(),
+                            offsets: HashMap::new(),
+                            size: 0,
+                        });
                     let offset = if self.final_pass {
-                        match pool.offsets.get(&key).or_else(|| pool.offsets.get(&(GLOBAL, var.clone()))) {
+                        match pool
+                            .offsets
+                            .get(&key)
+                            .or_else(|| pool.offsets.get(&(GLOBAL, var.clone())))
+                        {
                             Some(o) => *o,
-                            None => return Err(self.error(var_pos, &format!("Structure {} declared but not defined", var))),
+                            None => {
+                                return Err(self.error(
+                                    var_pos,
+                                    &format!("Structure {} declared but not defined", var),
+                                ))
+                            }
                         }
                     } else {
                         if !is_extern && !pool.instances.iter().any(|x| x.key == key) {
-                            pool.instances.push(PoolInstance { key: key.clone(), count, values: values.clone() });
+                            pool.instances.push(PoolInstance {
+                                key: key.clone(),
+                                count,
+                                values: values.clone(),
+                            });
                         }
                         0
                     };
-                    self.scopes.last_mut().unwrap().insert(var, VarInfo {
-                        ty: struct_name.to_string(),
-                        count,
-                        pointer: None,
-                        pool: Some((class, offset)),
-                    });
+                    self.scopes.last_mut().unwrap().insert(
+                        var,
+                        VarInfo {
+                            ty: struct_name.to_string(),
+                            count,
+                            pointer: None,
+                            pool: Some((class, offset)),
+                        },
+                    );
                 } else {
                     for (l, leaf) in leaves.iter().enumerate() {
                         let size = count.or(leaf.array);
-                        let mut decl = format!("{} {} {}{}", prefix, leaf.type_text, var, leaf.suffix);
+                        let mut decl =
+                            format!("{} {} {}{}", prefix, leaf.type_text, var, leaf.suffix);
                         if let Some(n) = size {
                             if n > 0 {
                                 decl.push_str(&format!("[{}]", n));
@@ -1032,7 +1172,9 @@ impl<'a> Lowering<'a> {
                         }
                         if let Some(v) = &values {
                             let vals: Vec<String> = if leaf.pointer.is_some() {
-                                v[l].iter().map(|x| self.pointer_init(x, var_pos)).collect::<Result<_, _>>()?
+                                v[l].iter()
+                                    .map(|x| self.pointer_init(x, var_pos))
+                                    .collect::<Result<_, _>>()?
                             } else {
                                 v[l].clone()
                             };
@@ -1045,12 +1187,15 @@ impl<'a> Lowering<'a> {
                         decl.push_str("; ");
                         out.push_str(decl.trim_start());
                     }
-                    self.scopes.last_mut().unwrap().insert(var, VarInfo {
-                        ty: struct_name.to_string(),
-                        count,
-                        pointer: None,
-                        pool: None,
-                    });
+                    self.scopes.last_mut().unwrap().insert(
+                        var,
+                        VarInfo {
+                            ty: struct_name.to_string(),
+                            count,
+                            pointer: None,
+                            pool: None,
+                        },
+                    );
                 }
             }
             match self.text(j) {
@@ -1090,8 +1235,20 @@ impl<'a> Lowering<'a> {
             if let Some(ty) = self.returns_struct.get(&name).cloned() {
                 let close = self.matching(j)?;
                 let a = self.next(close + 1);
-                let call = vec![Piece::Text(format!("{}(", name)), Piece::Raw(j, close), Piece::Text(")".into())];
-                let r = self.fields(ty, format!("{}__ret", name), None, None, a, close + 1, false)?;
+                let call = vec![
+                    Piece::Text(format!("{}(", name)),
+                    Piece::Raw(j, close),
+                    Piece::Text(")".into()),
+                ];
+                let r = self.fields(
+                    ty,
+                    format!("{}__ret", name),
+                    None,
+                    None,
+                    a,
+                    close + 1,
+                    false,
+                )?;
                 return Ok(r.map(|mut r| {
                     r.call = Some(call);
                     r
@@ -1104,8 +1261,20 @@ impl<'a> Lowering<'a> {
                 let close = self.matching(j)?;
                 let a = self.next(close + 1);
                 if self.text(a) == "->" {
-                    let e = vec![Piece::Text(format!("{}(", name)), Piece::Raw(j, close), Piece::Text(")".into())];
-                    return self.fields(ty.clone(), pool_name(&ty, class), Some(e.clone()), Some(e), a, close + 1, true);
+                    let e = vec![
+                        Piece::Text(format!("{}(", name)),
+                        Piece::Raw(j, close),
+                        Piece::Text(")".into()),
+                    ];
+                    return self.fields(
+                        ty.clone(),
+                        pool_name(&ty, class),
+                        Some(e.clone()),
+                        Some(e),
+                        a,
+                        close + 1,
+                        true,
+                    );
                 }
             }
             return Ok(None);
@@ -1141,9 +1310,17 @@ impl<'a> Lowering<'a> {
         if let Some(class) = info.pointer {
             // Index expression of the pointed structure
             let e: Vec<Piece> = match (info.count, &raw_piece) {
-                (Some(_), Some(r)) => vec![Piece::Text(format!("{}[", name)), r.clone(), Piece::Text("]".into())],
+                (Some(_), Some(r)) => vec![
+                    Piece::Text(format!("{}[", name)),
+                    r.clone(),
+                    Piece::Text("]".into()),
+                ],
                 (Some(_), None) => return Ok(None), // array of pointers used as a value
-                (None, Some(r)) => vec![Piece::Text(format!("({} + (", name)), r.clone(), Piece::Text("))".into())],
+                (None, Some(r)) => vec![
+                    Piece::Text(format!("({} + (", name)),
+                    r.clone(),
+                    Piece::Text("))".into()),
+                ],
                 (None, None) => vec![Piece::Text(name.clone())],
             };
             flat = pool_name(&ty, class);
@@ -1151,7 +1328,8 @@ impl<'a> Lowering<'a> {
                 if info.count.is_none() && raw.is_some() {
                     return Err(self.error(self.pos(i), "Unsupported dereference"));
                 }
-                return Ok(Some(StructRef { call: None,
+                return Ok(Some(StructRef {
+                    call: None,
                     flat,
                     sub: Some(e.clone()),
                     whole: Some(ty),
@@ -1165,7 +1343,15 @@ impl<'a> Lowering<'a> {
                 arrow_ok = true;
             } else if !(pointer_element && self.text(j) == ".") {
                 if pointer_element {
-                    return Ok(Some(StructRef { call: None, flat, sub: Some(e.clone()), whole: Some(ty), address: Some(e), decay: None, end }));
+                    return Ok(Some(StructRef {
+                        call: None,
+                        flat,
+                        sub: Some(e.clone()),
+                        whole: Some(ty),
+                        address: Some(e),
+                        decay: None,
+                        end,
+                    }));
                 }
                 return Ok(None); // pointer used as a value
             }
@@ -1177,25 +1363,45 @@ impl<'a> Lowering<'a> {
             }
             if info.count.is_some() && raw.is_none() {
                 if self.text(j) == "." || self.text(j) == "->" {
-                    return Err(self.error(self.pos(id), &format!("{} is an array of structures: an index is needed", name)));
+                    return Err(self.error(
+                        self.pos(id),
+                        &format!("{} is an array of structures: an index is needed", name),
+                    ));
                 }
                 if let Some((_, k)) = info.pool {
-                    return Ok(Some(StructRef { call: None, flat: name, sub: None, whole: None, address: None, decay: Some(k), end }));
+                    return Ok(Some(StructRef {
+                        call: None,
+                        flat: name,
+                        sub: None,
+                        whole: None,
+                        address: None,
+                        decay: Some(k),
+                        end,
+                    }));
                 }
-                return Err(self.error(self.pos(id), &format!("Structure array {} used as a value", name)));
+                return Err(self.error(
+                    self.pos(id),
+                    &format!("Structure array {} used as a value", name),
+                ));
             }
             if info.count.is_none() && raw.is_some() {
                 return Err(self.error(self.pos(id), &format!("{} is not an array", name)));
             }
             if self.text(j) == "->" {
-                return Err(self.error(self.pos(j), &format!("{} is not a pointer (use '.')", name)));
+                return Err(
+                    self.error(self.pos(j), &format!("{} is not a pointer (use '.')", name))
+                );
             }
             match info.pool {
                 Some((class, k)) => {
                     flat = pool_name(&ty, class);
                     let e = match &raw_piece {
                         Some(r) if k == 0 => vec![r.clone()],
-                        Some(r) => vec![Piece::Text(format!("{} + (", k)), r.clone(), Piece::Text(")".into())],
+                        Some(r) => vec![
+                            Piece::Text(format!("{} + (", k)),
+                            r.clone(),
+                            Piece::Text(")".into()),
+                        ],
                         None => vec![Piece::Text(k.to_string())],
                     };
                     sub = Some(e.clone());
@@ -1230,9 +1436,18 @@ impl<'a> Lowering<'a> {
                 arrow_ok = false;
                 let f = self.next(j + 1);
                 let fname = self.text(f).to_string();
-                let field = match self.structs.get(&ty).and_then(|s| s.fields.iter().find(|x| x.name == fname)) {
+                let field = match self
+                    .structs
+                    .get(&ty)
+                    .and_then(|s| s.fields.iter().find(|x| x.name == fname))
+                {
                     Some(x) => x.clone(),
-                    None => return Err(self.error(self.pos(f), &format!("No field {} in structure {}", fname, ty))),
+                    None => {
+                        return Err(self.error(
+                            self.pos(f),
+                            &format!("No field {} in structure {}", fname, ty),
+                        ))
+                    }
                 };
                 flat.push_str("__");
                 flat.push_str(&fname);
@@ -1242,7 +1457,15 @@ impl<'a> Lowering<'a> {
                 match field.field_type {
                     FieldType::Struct(s) => ty = s,
                     FieldType::Scalar { .. } => {
-                        return Ok(Some(StructRef { call: None, flat, sub, whole: None, address: None, decay: None, end }));
+                        return Ok(Some(StructRef {
+                            call: None,
+                            flat,
+                            sub,
+                            whole: None,
+                            address: None,
+                            decay: None,
+                            end,
+                        }));
                     }
                     FieldType::Pointer(t2, c2) => {
                         if self.text(j) == "->" {
@@ -1258,14 +1481,30 @@ impl<'a> Lowering<'a> {
                             address = Some(e);
                             arrow_ok = true;
                         } else {
-                            return Ok(Some(StructRef { call: None, flat, sub, whole: None, address: None, decay: None, end }));
+                            return Ok(Some(StructRef {
+                                call: None,
+                                flat,
+                                sub,
+                                whole: None,
+                                address: None,
+                                decay: None,
+                                end,
+                            }));
                         }
                     }
                 }
             } else if op == "->" {
                 return Err(self.error(self.pos(j), "'->' needs a pointer to a structure"));
             } else {
-                return Ok(Some(StructRef { call: None, flat, sub, whole: Some(ty), address, decay: None, end }));
+                return Ok(Some(StructRef {
+                    call: None,
+                    flat,
+                    sub,
+                    whole: Some(ty),
+                    address,
+                    decay: None,
+                    end,
+                }));
             }
         }
     }
@@ -1298,7 +1537,7 @@ impl<'a> Lowering<'a> {
         let mut i = start;
         let mut statement_start = start == 0;
         let mut last_value = false; // previous token is a value (binary operator follows)
-        // Previous significant token (the '(' of a call when lowering its arguments)
+                                    // Previous significant token (the '(' of a call when lowering its arguments)
         let mut prev = String::new();
         let mut k = start;
         while k > 0 {
@@ -1355,12 +1594,17 @@ impl<'a> Lowering<'a> {
                             (None, false) => format!("__anon{}", self.structs.len()),
                         };
                         if self.structs.contains_key(&name) {
-                            return Err(self.error(tok.pos, &format!("Structure {} already defined", name)));
+                            return Err(
+                                self.error(tok.pos, &format!("Structure {} already defined", name))
+                            );
                         }
                         self.structs.insert(name.clone(), def);
                         if typedef {
                             if !self.is_ident(a) {
-                                return Err(self.error(self.pos(a), "Type name expected after typedef struct"));
+                                return Err(self.error(
+                                    self.pos(a),
+                                    "Type name expected after typedef struct",
+                                ));
                             }
                             let tname = self.text(a).to_string();
                             self.typedefs.insert(tname, name);
@@ -1452,7 +1696,9 @@ impl<'a> Lowering<'a> {
                             }
                         } else if after == close {
                             size = Some(self.struct_size(&v.ty) * v.count.unwrap_or(1));
-                        } else if self.text(after) == "[" && self.next(self.matching(after)? + 1) == close {
+                        } else if self.text(after) == "["
+                            && self.next(self.matching(after)? + 1) == close
+                        {
                             size = Some(self.struct_size(&v.ty));
                         }
                     }
@@ -1489,8 +1735,19 @@ impl<'a> Lowering<'a> {
                         }
                         let r = self.struct_ref(v)?;
                         let r = match r {
-                            Some(r) if r.whole.as_ref() == Some(&ty) && r.decay.is_none() && self.text(self.next(r.end)) == ";" => r,
-                            _ => return Err(self.error(tok.pos, &format!("{} must return a structure of type {}", f, ty))),
+                            Some(r)
+                                if r.whole.as_ref() == Some(&ty)
+                                    && r.decay.is_none()
+                                    && self.text(self.next(r.end)) == ";" =>
+                            {
+                                r
+                            }
+                            _ => {
+                                return Err(self.error(
+                                    tok.pos,
+                                    &format!("{} must return a structure of type {}", f, ty),
+                                ))
+                            }
                         };
                         let semicolon = self.next(r.end);
                         let rsub = self.render_sub(&r.sub)?;
@@ -1500,10 +1757,16 @@ impl<'a> Lowering<'a> {
                         }
                         for leaf in self.leaves(&ty) {
                             match leaf.array {
-                                None => parts.push(format!("{}__ret{} = {}{}{}", f, leaf.suffix, r.flat, leaf.suffix, rsub)),
+                                None => parts.push(format!(
+                                    "{}__ret{} = {}{}{}",
+                                    f, leaf.suffix, r.flat, leaf.suffix, rsub
+                                )),
                                 Some(k) => {
                                     for e in 0..k {
-                                        parts.push(format!("{}__ret{}[{}] = {}{}{}[{}]", f, leaf.suffix, e, r.flat, leaf.suffix, rsub, e));
+                                        parts.push(format!(
+                                            "{}__ret{}[{}] = {}{}{}[{}]",
+                                            f, leaf.suffix, e, r.flat, leaf.suffix, rsub, e
+                                        ));
                                     }
                                 }
                             }
@@ -1535,7 +1798,9 @@ impl<'a> Lowering<'a> {
                             }
                         }
                     } else {
-                        return Err(self.error(tok.pos, "The address of a structure field can't be taken"));
+                        return Err(
+                            self.error(tok.pos, "The address of a structure field can't be taken")
+                        );
                     };
                     out.push_str(&text);
                     out.push_str(&self.newlines(i, r.end));
@@ -1598,7 +1863,10 @@ impl<'a> Lowering<'a> {
                                 let rhs_start = self.next(after + 1);
                                 if let Some(rhs) = self.struct_ref(rhs_start)? {
                                     let semicolon = self.next(rhs.end);
-                                    if rhs.whole.as_ref() == Some(&st) && rhs.decay.is_none() && self.text(semicolon) == ";" {
+                                    if rhs.whole.as_ref() == Some(&st)
+                                        && rhs.decay.is_none()
+                                        && self.text(semicolon) == ";"
+                                    {
                                         let lsub = self.render_sub(&r.sub)?;
                                         let rsub = self.render_sub(&rhs.sub)?;
                                         let mut parts = Vec::new();
@@ -1609,13 +1877,25 @@ impl<'a> Lowering<'a> {
                                             match leaf.array {
                                                 None => parts.push(format!(
                                                     "{}{}{} = {}{}{}",
-                                                    r.flat, leaf.suffix, lsub, rhs.flat, leaf.suffix, rsub
+                                                    r.flat,
+                                                    leaf.suffix,
+                                                    lsub,
+                                                    rhs.flat,
+                                                    leaf.suffix,
+                                                    rsub
                                                 )),
                                                 Some(k) => {
                                                     for e in 0..k {
                                                         parts.push(format!(
                                                             "{}{}{}[{}] = {}{}{}[{}]",
-                                                            r.flat, leaf.suffix, lsub, e, rhs.flat, leaf.suffix, rsub, e
+                                                            r.flat,
+                                                            leaf.suffix,
+                                                            lsub,
+                                                            e,
+                                                            rhs.flat,
+                                                            leaf.suffix,
+                                                            rsub,
+                                                            e
                                                         ));
                                                     }
                                                 }
@@ -1632,13 +1912,21 @@ impl<'a> Lowering<'a> {
                                 return Err(self.error(tok.pos, "Only a structure of the same type can be assigned to a structure"));
                             }
                             // Structure passed by value: one argument per field
-                            if (prev == "(" || prev == ",") && (self.text(after) == "," || self.text(after) == ")") {
+                            if (prev == "(" || prev == ",")
+                                && (self.text(after) == "," || self.text(after) == ")")
+                            {
                                 let leaves = self.leaves(&st);
                                 if leaves.iter().any(|l| l.array.is_some()) {
-                                    return Err(self.error(tok.pos, "Structures with array fields can't be passed by value"));
+                                    return Err(self.error(
+                                        tok.pos,
+                                        "Structures with array fields can't be passed by value",
+                                    ));
                                 }
                                 let s = self.render_sub(&r.sub)?;
-                                let mut args: Vec<String> = leaves.iter().map(|l| format!("{}{}{}", r.flat, l.suffix, s)).collect();
+                                let mut args: Vec<String> = leaves
+                                    .iter()
+                                    .map(|l| format!("{}{}{}", r.flat, l.suffix, s))
+                                    .collect();
                                 if let Some(c) = &r.call {
                                     // g(f()): the call is made with the first argument
                                     let c = self.render(c)?;
@@ -1681,16 +1969,16 @@ impl<'a> Lowering<'a> {
                         }
                     }
                 }
-                ";" => {
-                    if self.scopes.len() == 1 {
-                        self.pending_params = None;
-                        self.pending_fn = None;
-                    }
+                ";" if self.scopes.len() == 1 => {
+                    self.pending_params = None;
+                    self.pending_fn = None;
                 }
                 _ => (),
             }
             statement_start = matches!(tok.text.as_str(), ";" | "{" | "}" | ")" | ":" | "else");
-            last_value = matches!(tok.kind, Kind::Ident | Kind::Number) || tok.text == ")" || tok.text == "]";
+            last_value = matches!(tok.kind, Kind::Ident | Kind::Number)
+                || tok.text == ")"
+                || tok.text == "]";
             if matches!(tok.text.as_str(), "return" | "case" | "else") {
                 last_value = false;
             }
@@ -1714,16 +2002,27 @@ impl<'a> Lowering<'a> {
             let base = pool_name(&key.0, key.1);
             for (l, leaf) in pool.leaves.iter().enumerate() {
                 match key.1 {
-                    Class::Ram => out.push_str(&format!("{} {}{}[{}]; ", leaf.type_text, base, leaf.suffix, pool.size)),
+                    Class::Ram => out.push_str(&format!(
+                        "{} {}{}[{}]; ",
+                        leaf.type_text, base, leaf.suffix, pool.size
+                    )),
                     Class::Rom => {
                         let mut values = vec!["0".to_string(); pool.size];
                         for inst in &pool.instances {
                             let off = pool.offsets[&inst.key];
                             let n = inst.count.unwrap_or(1);
-                            let v = inst.values.as_ref().map(|v| v[l].clone()).unwrap_or_default();
+                            let v = inst
+                                .values
+                                .as_ref()
+                                .map(|v| v[l].clone())
+                                .unwrap_or_default();
                             for e in 0..n {
                                 let x = v.get(e).cloned().unwrap_or_else(|| "0".into());
-                                values[off + e] = if leaf.pointer.is_some() { self.pointer_init(&x, 0)? } else { x };
+                                values[off + e] = if leaf.pointer.is_some() {
+                                    self.pointer_init(&x, 0)?
+                                } else {
+                                    x
+                                };
                             }
                         }
                         out.push_str(&format!(
@@ -1749,7 +2048,10 @@ impl<'a> Lowering<'a> {
 // structs goes through untouched and compiles exactly as before.
 pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<String>, Error> {
     let tokens = tokenize(src);
-    if !tokens.iter().any(|t| t.kind == Kind::Ident && t.text == "struct") {
+    if !tokens
+        .iter()
+        .any(|t| t.kind == Kind::Ident && t.text == "struct")
+    {
         return Ok(None);
     }
     let pooled = pooled_types(&tokens);
@@ -1796,7 +2098,8 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
     if let Some(p) = pools.values().find(|p| p.size > 256) {
         let _ = p;
         return Err(Error::Configuration {
-            error: "A pool of structures used through pointers can't have more than 255 elements".into(),
+            error: "A pool of structures used through pointers can't have more than 255 elements"
+                .into(),
         });
     }
     // Second pass: generate the code

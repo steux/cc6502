@@ -24,7 +24,7 @@ program      =   { SOI ~ decl+ ~ EOI }
 
 
 decl = { unit_separator
-       | enclosed_decl 
+       | enclosed_decl
        | var_decl
        | func_vec_decl
        | func_decl 

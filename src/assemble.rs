@@ -260,7 +260,11 @@ impl AssemblyCode {
             if inst.mnemonic == AsmMnemonic::LDA {
                 // a protected load (a datastream read) never counts as a known value of A:
                 // reading it again gives the next byte of the stream
-                accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
+                accumulator = if inst.protected {
+                    None
+                } else {
+                    Some(inst.dasm_operand.clone())
+                };
                 flags = FlagsState::A;
             } else if inst.mnemonic == AsmMnemonic::LDX {
                 x_register = Some(inst.dasm_operand.clone());
@@ -324,7 +328,11 @@ impl AssemblyCode {
                         if let Some(AsmLine::Instruction(inst)) = &first {
                             if inst.mnemonic == AsmMnemonic::LDA {
                                 // same as above, protected loads don't count
-                                accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
+                                accumulator = if inst.protected {
+                                    None
+                                } else {
+                                    Some(inst.dasm_operand.clone())
+                                };
                                 flags = FlagsState::A;
                             } else if inst.mnemonic == AsmMnemonic::LDX {
                                 x_register = Some(inst.dasm_operand.clone());
@@ -565,7 +573,11 @@ impl AssemblyCode {
                                 }
                             }
                             // same as above, protected loads don't count
-                            accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
+                            accumulator = if inst.protected {
+                                None
+                            } else {
+                                Some(inst.dasm_operand.clone())
+                            };
                             flags = FlagsState::A;
                         }
                         AsmMnemonic::LDX => {
@@ -763,7 +775,11 @@ impl AssemblyCode {
                 if let Some(AsmLine::Instruction(inst)) = &first {
                     if inst.mnemonic == AsmMnemonic::LDA {
                         // same as above, protected loads don't count
-                        accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
+                        accumulator = if inst.protected {
+                            None
+                        } else {
+                            Some(inst.dasm_operand.clone())
+                        };
                     }
                     if inst.mnemonic == AsmMnemonic::LDX {
                         x_register = Some(inst.dasm_operand.clone());
@@ -804,7 +820,10 @@ impl AssemblyCode {
     /// Immediates known to be > $23 are left untouched. Protected loads (load()
     /// intrinsic, or datastream symbols such as DS0DATA) are left untouched:
     /// they are the intentional datastream reads.
-    pub fn cdfj_protect_immediate_loads(&mut self, constant: &mut dyn FnMut(&str) -> String) -> u32 {
+    pub fn cdfj_protect_immediate_loads(
+        &mut self,
+        constant: &mut dyn FnMut(&str) -> String,
+    ) -> u32 {
         let mut nb = 0;
         for line in self.code.iter_mut() {
             if let AsmLine::Instruction(inst) = line {
@@ -816,7 +835,9 @@ impl AssemblyCode {
                     // anything we can't parse (a label, <sym, an expression) is rewritten too:
                     // better 1 cycle slower than reading a datastream by accident
                     let safe = if let Some(hex) = value.strip_prefix('$') {
-                        i64::from_str_radix(hex, 16).map(|v| v > 0x23).unwrap_or(false)
+                        i64::from_str_radix(hex, 16)
+                            .map(|v| v > 0x23)
+                            .unwrap_or(false)
                     } else {
                         value.parse::<i64>().map(|v| v > 0x23).unwrap_or(false)
                     };
@@ -842,7 +863,11 @@ impl AssemblyCode {
                 AsmLine::Comment(_) => continue,
                 AsmLine::Instruction(inst) => return inst.mnemonic == AsmMnemonic::JMP,
                 AsmLine::Inline(s, _) => {
-                    return s.split_whitespace().next().map(|w| w.eq_ignore_ascii_case("jmp")).unwrap_or(false)
+                    return s
+                        .split_whitespace()
+                        .next()
+                        .map(|w| w.eq_ignore_ascii_case("jmp"))
+                        .unwrap_or(false)
                 }
                 _ => return false,
             }

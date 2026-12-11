@@ -662,8 +662,8 @@ pub fn process<I: BufRead, O: Write>(
                                     .map(|d| d.join(&fname))
                                     .filter(|p| p.exists())
                                     .map(|p| p.to_string_lossy().to_string());
-                                if !path.exists() && local.is_some() {
-                                    px = local.unwrap();
+                                if let Some(l) = local.filter(|_| !path.exists()) {
+                                    px = l;
                                     path = Path::new(&px);
                                 } else if !path.exists() {
                                     let mut found = false;

@@ -447,7 +447,12 @@ impl<'a> GeneratorState<'a> {
     /// Multiplication by a power of two (and division of an unsigned value by a
     /// power of two) are compiled as shifts: returns the operand, the shift
     /// operation and the shift count.
-    fn power_of_two_operation(&self, lhs: &Expr, op: &Operation, rhs: &Expr) -> Option<(Expr, Operation, i32)> {
+    fn power_of_two_operation(
+        &self,
+        lhs: &Expr,
+        op: &Operation,
+        rhs: &Expr,
+    ) -> Option<(Expr, Operation, i32)> {
         let log2 = |e: &Expr| -> Option<i32> {
             if let Expr::Integer(v) = e {
                 if *v > 0 && (*v & (*v - 1)) == 0 && *v <= 0x8000 {
@@ -796,9 +801,15 @@ impl<'a> GeneratorState<'a> {
                         let v = self.compiler_state.get_variable(variable);
                         let array = v.var_type != VariableType::Char
                             && v.var_type != VariableType::Short
-                            && !(v.var_type == VariableType::CharPtr && !v.var_const && v.size == 1)
+                            && !(v.var_type == VariableType::CharPtr
+                                && !v.var_const
+                                && v.size == 1)
                             && !(high_byte && v.var_type == VariableType::CharPtr && v.signed);
-                        let free = if reg == "X" { !self.saved_x } else { !self.saved_y };
+                        let free = if reg == "X" {
+                            !self.saved_x
+                        } else {
+                            !self.saved_y
+                        };
                         if array && free {
                             let name = format!("{}+{}", variable, k);
                             if reg == "X" {
@@ -850,7 +861,9 @@ impl<'a> GeneratorState<'a> {
                                 // CDFJ datastream: keep the symbol so that the
                                 // fast fetch "LDA #<DSxDATA" is recognized
                                 Ok(ExprType::Absolute(variable.into(), false, 0))
-                            } else if let VariableDefinition::Value(VariableValue::Int(val)) = &v.def {
+                            } else if let VariableDefinition::Value(VariableValue::Int(val)) =
+                                &v.def
+                            {
                                 Ok(ExprType::Immediate(*val))
                             } else if high_byte && v.var_type == VariableType::Char && v.signed {
                                 self.generate_sign_extend(
@@ -929,7 +942,10 @@ impl<'a> GeneratorState<'a> {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Subscript not allowed on variables", pos))
-                            } else if (tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed)
+                            } else if (tmp_in_use
+                                || self.tmp_in_use
+                                || self.saved_y
+                                || self.y_indexed)
                                 && !self.saved_x
                                 && !self.x_indexed
                                 && !(v.var_type == VariableType::CharPtr
@@ -942,7 +958,9 @@ impl<'a> GeneratorState<'a> {
                                     self.compiler_state
                                         .warning("Performance hit. X has to be saved", pos);
                                 }
-                                self.asm_save_x(dummy.unwrap());
+                                if let Some(line) = dummy {
+                                    self.asm_save_x(line);
+                                }
                                 self.asm(LDX, &sub_output, pos, false)?;
                                 if let ExprType::A(_) = sub_output {
                                     // The subscript value moved from A to X
@@ -950,7 +968,11 @@ impl<'a> GeneratorState<'a> {
                                 }
                                 self.saved_x = true;
                                 Ok(ExprType::AbsoluteX(variable.into()))
-                            } else if tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed {
+                            } else if tmp_in_use
+                                || self.tmp_in_use
+                                || self.saved_y
+                                || self.y_indexed
+                            {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Code too complex for the compiler", pos))
@@ -984,7 +1006,9 @@ impl<'a> GeneratorState<'a> {
                                     self.compiler_state
                                         .warning("Performance hit. X has to be saved", pos);
                                 }
-                                self.asm_save_x(dummy.unwrap());
+                                if let Some(line) = dummy {
+                                    self.asm_save_x(line);
+                                }
                                 self.asm(LDX, &sub_output, pos, false)?;
                                 if let ExprType::A(_) = sub_output {
                                     // The subscript value moved from A to X
@@ -992,7 +1016,11 @@ impl<'a> GeneratorState<'a> {
                                 }
                                 self.saved_x = true;
                                 Ok(ExprType::AbsoluteX(variable.into()))
-                            } else if tmp_in_use || self.tmp_in_use || self.saved_y || self.y_indexed {
+                            } else if tmp_in_use
+                                || self.tmp_in_use
+                                || self.saved_y
+                                || self.y_indexed
+                            {
                                 Err(self
                                     .compiler_state
                                     .syntax_error("Code too complex for the compiler", pos))
@@ -1441,7 +1469,12 @@ impl<'a> GeneratorState<'a> {
 
 /// Subscript K + X, X + K, K + Y or Y + K (0 < K < 256): returns the register and K
 fn constant_offset_subscript(sub: &Expr) -> Option<(&'static str, i32)> {
-    if let Expr::BinOp { lhs, op: Operation::Add(false), rhs } = sub {
+    if let Expr::BinOp {
+        lhs,
+        op: Operation::Add(false),
+        rhs,
+    } = sub
+    {
         let reg = |e: &Expr| match e {
             Expr::Identifier(name, s) if matches!(**s, Expr::Nothing) && name == "X" => Some("X"),
             Expr::Identifier(name, s) if matches!(**s, Expr::Nothing) && name == "Y" => Some("Y"),

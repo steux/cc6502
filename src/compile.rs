@@ -1713,13 +1713,11 @@ impl<'a> CompilerState<'a> {
                                 && previous.def == def;
                             if self.extern_variables.remove(&name) {
                                 // definition of a variable declared extern: replace it
-                            } else if same && def == VariableDefinition::None
-                                || same && var_const
-                            {
+                            } else if same && def == VariableDefinition::None || same && var_const {
                                 continue; // identical declaration
                             } else {
                                 return Err(self.syntax_error(
-                                    &format!("Variable {} already defined", &name),
+                                    &format!("Variable {} already defined", name),
                                     start,
                                 ));
                             }
@@ -2315,7 +2313,11 @@ impl<'a> CompilerState<'a> {
                     }
                     // The same assembler code can come from a header included in
                     // several translation units: insert it once
-                    if !self.included_assembler.iter().any(|a| a.0 == str && a.3 == bank) {
+                    if !self
+                        .included_assembler
+                        .iter()
+                        .any(|a| a.0 == str && a.3 == bank)
+                    {
                         self.included_assembler
                             .push((str.into(), filename, codesize, bank));
                     }
