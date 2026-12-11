@@ -98,6 +98,8 @@ impl<'a> GeneratorState<'a> {
         let nb_bytes;
 
         let mut cycles = match mnemonic {
+            // needed for the PHP/PLP pair we put around index restores
+            // (see restore_index_registers_keep_flags)
             PHA | PLA | PHP => 3,
             PLP => 4,
             INC | DEC => 4,
@@ -613,6 +615,8 @@ impl<'a> GeneratorState<'a> {
         }
     }
 
+    /// Saves X into ccsavx. The STX goes into a line that was reserved before the
+    /// subscript code was generated: we only find out that X has to come back later.
     pub(crate) fn asm_save_x(&mut self, line: usize) {
         self.uses_ccsavx = true;
         if let Some(f) = &self.current_function {
@@ -629,6 +633,7 @@ impl<'a> GeneratorState<'a> {
         }
     }
 
+    /// LDX ccsavx, at the current end of the function
     pub(crate) fn asm_restore_x(&mut self) {
         if let Some(f) = &self.current_function {
             let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
@@ -670,6 +675,8 @@ impl<'a> GeneratorState<'a> {
         self.x_indexed = false;
         self.y_indexed = false;
         if self.saved_y || self.saved_x {
+            // LDY / LDX would change N and Z, and the branch right after needs them.
+            // PHP/PLP costs 7 cycles, but it's the only safe way to do it.
             self.sasm(PHP)?;
             if self.saved_y {
                 self.asm_restore_y();
@@ -752,6 +759,8 @@ impl<'a> GeneratorState<'a> {
                     pool.len() - 1
                 }
             };
+            // the label itself is written by the cartridge builder, right after the code
+            // of the bank
             format!("CDFJ_K{}_{}", bank, n)
         });
         if nb > 0 {
@@ -786,6 +795,9 @@ impl<'a> GeneratorState<'a> {
                 }
             }
             // Functions referenced by inline assembler (asm("jmp name"))
+            // without this, a C function that is only reached from asm("...") gets dropped
+            // as unused and dasm stops with an undefined label (the SpaceHive kernel did
+            // exactly that)
             if let Some(code) = self.functions_code.get(f) {
                 for w in code.inline_words() {
                     if w != f && self.compiler_state.functions.contains_key(&w) {
@@ -800,6 +812,7 @@ impl<'a> GeneratorState<'a> {
         let mut functions_actually_in_use = HashSet::<String>::new();
         self.function_is_actually_in_use("main", &mut functions_actually_in_use);
         // Functions referenced by included assembler code (jmp name, jsr name)
+        // same thing for #include "kernel.asm": the asm can jsr / jmp into C code
         let mut referenced = Vec::new();
         for a in &self.compiler_state.included_assembler {
             for line in a.0.lines() {
@@ -840,6 +853,7 @@ pub fn is_cdfj_fetcher_name(name: &str) -> bool {
     if matches!(name, "DSCOMM" | "DSJMP" | "DSJMP1" | "DSJMP2" | "AMPLITUDE") {
         return true;
     }
+    // DS0DATA .. DS31DATA. Anything else (DS32DATA, DSXDATA...) is a normal symbol
     if let Some(n) = name.strip_prefix("DS").and_then(|n| n.strip_suffix("DATA")) {
         return n.parse::<u32>().map(|v| v < 32).unwrap_or(false);
     }

@@ -2007,6 +2007,7 @@ impl<'a> CompilerState<'a> {
                 Rule::id_name => {
                     name = pair.as_str().to_string();
                     if is_static {
+                        // S<unit>_ prefix: can't clash with a user name unless someone really tries
                         let long = format!("S{}_{}", self.translation_unit, name);
                         self.file_statics.insert(name, long.clone());
                         name = long;

@@ -80,10 +80,13 @@ pub struct GeneratorState<'a> {
     protected: bool,
     carry_propagation_error: bool,
     saved_y: bool,
+    // X was stored in ccsavx because a subscript needed the register
+    // (same idea as saved_y / cctmp for Y)
     saved_x: bool,
     // X or Y is the subscript of an operand still to be used
     x_indexed: bool,
     y_indexed: bool,
+    // tells the cartridge builder to reserve ccsavx, only if somebody used it
     pub uses_ccsavx: bool,
     // CDFJ: constants read from ROM instead of LDA #n, by bank (values in order)
     pub cdfj_constants: HashMap<u32, Vec<String>>,

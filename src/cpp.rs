@@ -697,6 +697,7 @@ pub fn process<I: BufRead, O: Write>(
                                     output.write_all(format!("; file: {}\n", fname).as_bytes())?;
                                 }
                                 let f = BufReader::new(f);
+                                // remember where we are: nested includes resolve their relative paths from here
                                 context.current_filename = path.to_string_lossy().to_string();
                                 context.includes_stack.push((filename.clone(), line));
                                 let mut mapped_lines = process(f, output, context, assembler)?;

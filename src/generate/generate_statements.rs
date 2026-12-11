@@ -344,6 +344,9 @@ impl<'a> GeneratorState<'a> {
                                 Ok(ExprType::Absolute(var.clone(), true, 0))
                             } else {
                                 // We have to use indirect addressing for this deref
+                                // (Y is already taken by another subscript, or cctmp holds a saved
+                                // Y: no room left for this deref, so we give up instead of
+                                // generating wrong code)
                                 if self.tmp_in_use || self.y_indexed {
                                     Err(self
                                         .compiler_state
@@ -484,6 +487,8 @@ impl<'a> GeneratorState<'a> {
                 }
             }
             Operation::Div(assign) => {
+                // shifting a negative number rounds the wrong way (-3 / 2 would give -2),
+                // so the division trick is only for unsigned values
                 if unsigned(lhs) {
                     log2(rhs).map(|n| (lhs.clone(), Operation::Brs(*assign), n))
                 } else {

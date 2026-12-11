@@ -61,6 +61,8 @@ use crate::error::Error;
 type MappedLines = Vec<(Rc<String>, u32, Option<(Rc<String>, u32)>)>;
 
 #[derive(Debug, Clone, PartialEq)]
+// Token kinds. Opaque is the included assembler blob: we never look inside it,
+// it just goes through untouched.
 enum Kind {
     Ident,
     Number,
@@ -70,6 +72,8 @@ enum Kind {
 }
 
 #[derive(Debug, Clone)]
+// pos is a byte offset in the preprocessed text. Keep it, error messages and
+// the line mapping both depend on it.
 struct Token {
     kind: Kind,
     text: String,
@@ -84,6 +88,8 @@ enum Class {
 }
 
 #[derive(Debug, Clone)]
+// What a field can be. Nested structs get flattened later (see leaves()), and a
+// pointer field is just one byte: the index in the pool of the pointed type.
 enum FieldType {
     Scalar { type_text: String, bytes: usize },
     Struct(String),
@@ -91,6 +97,7 @@ enum FieldType {
 }
 
 #[derive(Debug, Clone)]
+// array is Some(n) for fields like `unsigned char frames[4];`
 struct Field {
     name: String,
     field_type: FieldType,
@@ -98,6 +105,8 @@ struct Field {
 }
 
 #[derive(Debug, Clone)]
+// Fields in declaration order. The order matters, it's also the order of the
+// generated variables (and of their RAM addresses).
 struct StructDef {
     fields: Vec<Field>,
 }
@@ -124,6 +133,8 @@ struct VarInfo {
 }
 
 #[derive(Debug, Clone)]
+// An initializer as written: one value or a {...} list. Lists nest for arrays
+// of structs, e.g. { {1, 2}, {3, 4} }.
 enum Init {
     Value(String),
     List(Vec<Init>),
@@ -150,6 +161,9 @@ struct StructRef {
 }
 
 #[derive(Debug, Clone)]
+// One global struct (or array of structs) that lives in a pool.
+// key = (scope, name). values is only filled for const structs, since the ROM
+// pool needs the actual bytes.
 struct PoolInstance {
     key: (usize, String),
     count: Option<usize>,
@@ -157,6 +171,8 @@ struct PoolInstance {
 }
 
 #[derive(Debug, Clone)]
+// Every struct of one type that can be pointed to. offsets tells where each
+// instance starts in the pool arrays; size counts slot 0 too (that's NULL).
 struct Pool {
     leaves: Vec<Leaf>,
     instances: Vec<PoolInstance>,
@@ -164,14 +180,19 @@ struct Pool {
     size: usize,
 }
 
+// scope id used in the PoolInstance keys for globals
 const GLOBAL: usize = usize::MAX;
 
+// longest punctuators first, otherwise `<<=` comes out as `<<` and `=`
 const PUNCT3: [&str; 3] = ["<<=", ">>=", "..."];
 const PUNCT2: [&str; 19] = [
     "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=",
     "&=", "|=", "^=", "%=",
 ];
 
+// A tiny C tokenizer. It doesn't need to be clever: the real parser runs later on
+// the lowered text, here we only need enough to spot the struct stuff and rewrite
+// it. Whitespace is kept as tokens so the output keeps the same line breaks.
 fn tokenize(src: &str) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
@@ -245,6 +266,8 @@ fn tokenize(src: &str) -> Vec<Token> {
     tokens
 }
 
+// Storage and memory qualifiers that can show up before a type. bankN is checked
+// by hand at the end since N can be anything.
 fn is_qualifier(t: &str) -> bool {
     matches!(
         t,
@@ -266,6 +289,8 @@ fn is_qualifier(t: &str) -> bool {
     ) || (t.starts_with("bank") && t.len() > 4 && t[4..].chars().all(|c| c.is_ascii_digit()))
 }
 
+// RAM pool keeps the type name, the ROM one gets a __rom suffix: const structs
+// can't share the RAM arrays.
 fn pool_name(ty: &str, class: Class) -> String {
     match class {
         Class::Ram => ty.to_string(),
@@ -273,6 +298,8 @@ fn pool_name(ty: &str, class: Class) -> String {
     }
 }
 
+// The qualifiers that move a variable to some special memory. Those variables
+// can't go into a pool, the pool arrays live in plain RAM / ROM.
 fn is_memory_qualifier(t: &str) -> bool {
     is_qualifier(t) && !matches!(t, "const" | "static" | "extern")
 }
@@ -325,6 +352,9 @@ fn pooled_types(tokens: &[Token]) -> HashSet<String> {
     pooled
 }
 
+// State of one pass over the source. When pointers are involved we go twice: the
+// first pass only collects who goes into each pool, the second one knows the final
+// offsets and writes the code (see lower_structures at the bottom).
 struct Lowering<'a> {
     src: &'a str,
     mapped_lines: &'a MappedLines,
@@ -1714,6 +1744,9 @@ impl<'a> Lowering<'a> {
 
 /// Lowers the structures of a preprocessed program. Programs without the
 /// struct keyword are returned unchanged.
+// Entry point, called from compile() right after the preprocessor.
+// Returns None if there isn't a single `struct` in the program, so code without
+// structs goes through untouched and compiles exactly as before.
 pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<String>, Error> {
     let tokens = tokenize(src);
     if !tokens.iter().any(|t| t.kind == Kind::Ident && t.text == "struct") {
@@ -1759,6 +1792,7 @@ pub fn lower_structures(src: &str, mapped_lines: &MappedLines) -> Result<Option<
         }
         pool.size = offset;
     }
+    // a pointer is one byte, so 255 structs + NULL is the hard limit
     if let Some(p) = pools.values().find(|p| p.size > 256) {
         let _ = p;
         return Err(Error::Configuration {

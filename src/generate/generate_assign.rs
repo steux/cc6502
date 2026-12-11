@@ -34,6 +34,8 @@ impl<'a> GeneratorState<'a> {
         high_byte: bool,
     ) -> Result<ExprType, Error> {
         match left {
+            // X is busy as a subscript right now and its real value sits in ccsavx,
+            // so the assignment goes there
             ExprType::X if self.saved_x => self.generate_assign(
                 &ExprType::Absolute("ccsavx".into(), true, 0),
                 right,

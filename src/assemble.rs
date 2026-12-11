@@ -258,6 +258,8 @@ impl AssemblyCode {
         // Analyze the first instruction to check for a load
         if let Some(AsmLine::Instruction(inst)) = &first {
             if inst.mnemonic == AsmMnemonic::LDA {
+                // a protected load (a datastream read) never counts as a known value of A:
+                // reading it again gives the next byte of the stream
                 accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                 flags = FlagsState::A;
             } else if inst.mnemonic == AsmMnemonic::LDX {
@@ -321,6 +323,7 @@ impl AssemblyCode {
                         // Analyze the first instruction to check for a load
                         if let Some(AsmLine::Instruction(inst)) = &first {
                             if inst.mnemonic == AsmMnemonic::LDA {
+                                // same as above, protected loads don't count
                                 accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                                 flags = FlagsState::A;
                             } else if inst.mnemonic == AsmMnemonic::LDX {
@@ -561,6 +564,7 @@ impl AssemblyCode {
                                     }
                                 }
                             }
+                            // same as above, protected loads don't count
                             accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                             flags = FlagsState::A;
                         }
@@ -758,6 +762,7 @@ impl AssemblyCode {
                 // Analyze the first instruction to check for a load
                 if let Some(AsmLine::Instruction(inst)) = &first {
                     if inst.mnemonic == AsmMnemonic::LDA {
+                        // same as above, protected loads don't count
                         accumulator = if inst.protected { None } else { Some(inst.dasm_operand.clone()) };
                     }
                     if inst.mnemonic == AsmMnemonic::LDX {
@@ -791,8 +796,11 @@ impl AssemblyCode {
     /// When CDFJ fast fetch mode is on, the cartridge intercepts every
     /// `LDA #imm` whose operand is <= $23 and returns datastream data instead.
     /// This pass rewrites every non protected `LDA #imm` that could be hijacked
-    /// into `LDA CDFJ_ID+imm` (an absolute read from a 256 byte identity table
-    /// present in every 6507 bank), which yields the same value and flags.
+    /// into a read of a ROM constant (`constant` gives the label, see
+    /// GeneratorState::cdfj_protect_immediate_loads: one small pool of bytes per
+    /// bank), which yields the same value and flags. It costs 1 cycle and 1 byte
+    /// more. If a kernel needs exact timing, put the constant in X or Y instead:
+    /// LDX #n / LDY #n are never intercepted.
     /// Immediates known to be > $23 are left untouched. Protected loads (load()
     /// intrinsic, or datastream symbols such as DS0DATA) are left untouched:
     /// they are the intentional datastream reads.
@@ -805,6 +813,8 @@ impl AssemblyCode {
                     && inst.dasm_operand.starts_with('#')
                 {
                     let value = &inst.dasm_operand[1..];
+                    // anything we can't parse (a label, <sym, an expression) is rewritten too:
+                    // better 1 cycle slower than reading a datastream by accident
                     let safe = if let Some(hex) = value.strip_prefix('$') {
                         i64::from_str_radix(hex, 16).map(|v| v > 0x23).unwrap_or(false)
                     } else {
@@ -812,6 +822,7 @@ impl AssemblyCode {
                     };
                     if !safe {
                         inst.dasm_operand = constant(value);
+                        // LDA abs: 3 bytes / 4 cycles, instead of 2 / 2 for the immediate
                         inst.nb_bytes = 3;
                         inst.cycles = 4;
                         nb += 1;
@@ -827,6 +838,7 @@ impl AssemblyCode {
     pub fn ends_with_jump(&self) -> bool {
         for line in self.code.iter().rev() {
             match line {
+                // trailing comments don't generate anything, skip them
                 AsmLine::Comment(_) => continue,
                 AsmLine::Instruction(inst) => return inst.mnemonic == AsmMnemonic::JMP,
                 AsmLine::Inline(s, _) => {
@@ -843,6 +855,8 @@ impl AssemblyCode {
         let mut words = Vec::new();
         for line in &self.code {
             if let AsmLine::Inline(s, _) = line {
+                // drop what comes after ';' so a comment that mentions a function doesn't
+                // keep it alive
                 let code = s.split(';').next().unwrap_or("");
                 for w in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
                     if !w.is_empty() {
