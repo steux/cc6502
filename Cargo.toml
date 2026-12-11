@@ -1,6 +1,6 @@
 [package]
 name = "cc6502"
-version = "1.0.35"
+version = "1.0.36"
 edition = "2021"
 authors = ["Bruno STEUX <bruno.steux@gmail.com>", "JCV"]
 license = "GPL-3.0-or-later"
