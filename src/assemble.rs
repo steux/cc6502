@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023-2024 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -257,7 +258,13 @@ impl AssemblyCode {
         // Analyze the first instruction to check for a load
         if let Some(AsmLine::Instruction(inst)) = &first {
             if inst.mnemonic == AsmMnemonic::LDA {
-                accumulator = Some(inst.dasm_operand.clone());
+                // a protected load (a datastream read) never counts as a known value of A:
+                // reading it again gives the next byte of the stream
+                accumulator = if inst.protected {
+                    None
+                } else {
+                    Some(inst.dasm_operand.clone())
+                };
                 flags = FlagsState::A;
             } else if inst.mnemonic == AsmMnemonic::LDX {
                 x_register = Some(inst.dasm_operand.clone());
@@ -320,7 +327,12 @@ impl AssemblyCode {
                         // Analyze the first instruction to check for a load
                         if let Some(AsmLine::Instruction(inst)) = &first {
                             if inst.mnemonic == AsmMnemonic::LDA {
-                                accumulator = Some(inst.dasm_operand.clone());
+                                // same as above, protected loads don't count
+                                accumulator = if inst.protected {
+                                    None
+                                } else {
+                                    Some(inst.dasm_operand.clone())
+                                };
                                 flags = FlagsState::A;
                             } else if inst.mnemonic == AsmMnemonic::LDX {
                                 x_register = Some(inst.dasm_operand.clone());
@@ -560,7 +572,12 @@ impl AssemblyCode {
                                     }
                                 }
                             }
-                            accumulator = Some(inst.dasm_operand.clone());
+                            // same as above, protected loads don't count
+                            accumulator = if inst.protected {
+                                None
+                            } else {
+                                Some(inst.dasm_operand.clone())
+                            };
                             flags = FlagsState::A;
                         }
                         AsmMnemonic::LDX => {
@@ -757,7 +774,12 @@ impl AssemblyCode {
                 // Analyze the first instruction to check for a load
                 if let Some(AsmLine::Instruction(inst)) = &first {
                     if inst.mnemonic == AsmMnemonic::LDA {
-                        accumulator = Some(inst.dasm_operand.clone());
+                        // same as above, protected loads don't count
+                        accumulator = if inst.protected {
+                            None
+                        } else {
+                            Some(inst.dasm_operand.clone())
+                        };
                     }
                     if inst.mnemonic == AsmMnemonic::LDX {
                         x_register = Some(inst.dasm_operand.clone());
@@ -783,6 +805,92 @@ impl AssemblyCode {
                 second = iter.next();
             }
         }
+    }
+
+    /// CDFJ fast fetch support.
+    ///
+    /// When CDFJ fast fetch mode is on, the cartridge intercepts every
+    /// `LDA #imm` whose operand is <= $23 and returns datastream data instead.
+    /// This pass rewrites every non protected `LDA #imm` that could be hijacked
+    /// into a read of a ROM constant (`constant` gives the label, see
+    /// GeneratorState::cdfj_protect_immediate_loads: one small pool of bytes per
+    /// bank), which yields the same value and flags. It costs 1 cycle and 1 byte
+    /// more. If a kernel needs exact timing, put the constant in X or Y instead:
+    /// LDX #n / LDY #n are never intercepted.
+    /// Immediates known to be > $23 are left untouched. Protected loads (load()
+    /// intrinsic, or datastream symbols such as DS0DATA) are left untouched:
+    /// they are the intentional datastream reads.
+    pub fn cdfj_protect_immediate_loads(
+        &mut self,
+        constant: &mut dyn FnMut(&str) -> String,
+    ) -> u32 {
+        let mut nb = 0;
+        for line in self.code.iter_mut() {
+            if let AsmLine::Instruction(inst) = line {
+                if inst.mnemonic == AsmMnemonic::LDA
+                    && !inst.protected
+                    && inst.dasm_operand.starts_with('#')
+                {
+                    let value = &inst.dasm_operand[1..];
+                    // anything we can't parse (a label, <sym, an expression) is rewritten too:
+                    // better 1 cycle slower than reading a datastream by accident
+                    let safe = if let Some(hex) = value.strip_prefix('$') {
+                        i64::from_str_radix(hex, 16)
+                            .map(|v| v > 0x23)
+                            .unwrap_or(false)
+                    } else {
+                        value.parse::<i64>().map(|v| v > 0x23).unwrap_or(false)
+                    };
+                    if !safe {
+                        inst.dasm_operand = constant(value);
+                        // LDA abs: 3 bytes / 4 cycles, instead of 2 / 2 for the immediate
+                        inst.nb_bytes = 3;
+                        inst.cycles = 4;
+                        nb += 1;
+                    }
+                }
+            }
+        }
+        nb
+    }
+
+    /// True if the code ends with an unconditional jump (JMP instruction or
+    /// inline "jmp ..."), so that nothing follows it: no RTS is needed
+    pub fn ends_with_jump(&self) -> bool {
+        for line in self.code.iter().rev() {
+            match line {
+                // trailing comments don't generate anything, skip them
+                AsmLine::Comment(_) => continue,
+                AsmLine::Instruction(inst) => return inst.mnemonic == AsmMnemonic::JMP,
+                AsmLine::Inline(s, _) => {
+                    return s
+                        .split_whitespace()
+                        .next()
+                        .map(|w| w.eq_ignore_ascii_case("jmp"))
+                        .unwrap_or(false)
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Words of the inline assembler lines (to find the functions they reference)
+    pub fn inline_words(&self) -> Vec<String> {
+        let mut words = Vec::new();
+        for line in &self.code {
+            if let AsmLine::Inline(s, _) = line {
+                // drop what comes after ';' so a comment that mentions a function doesn't
+                // keep it alive
+                let code = s.split(';').next().unwrap_or("");
+                for w in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if !w.is_empty() {
+                        words.push(w.to_string());
+                    }
+                }
+            }
+        }
+        words
     }
 
     pub fn check_branches(&mut self) -> u32 {

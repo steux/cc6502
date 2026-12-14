@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "cc6502"
-version = "1.0.35"
+version = "1.0.36"
 dependencies = [
  "clap",
  "env_logger",

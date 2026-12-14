@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -76,6 +77,24 @@ impl Context {
         c.regexes.push(Vec::new());
         c
     }
+    /// Continues the numbering of string literals of a previous context, so
+    /// that several translation units can share the same literal table.
+    pub fn continue_literals_from(&mut self, previous: &Context) {
+        self.literal_strings = previous.literal_strings.clone();
+        self.literal_strings_number = previous.literal_strings_number;
+    }
+
+    /// Adds the macros of another context that are not defined in this one.
+    /// Used to keep the macros of every translation unit visible to the
+    /// cartridge builder (bank switching scheme selection, etc.)
+    pub fn merge_macros(&mut self, other: &Context) {
+        for (name, value) in &other.defs {
+            if !self.defs.contains_key(name) {
+                self.defs.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
     /// Defines a macro within a context.
     ///
     pub fn define<N: Into<String>, V: Into<String>>(&mut self, name: N, value: V) -> &mut Self {
@@ -634,10 +653,19 @@ pub fn process<I: BufRead, O: Write>(
                                     }
                                 }
 
-                                // Open include file
+                                // Open include file: current directory, then the
+                                // directory of the including file, then -I directories
                                 let mut px;
                                 let mut path = Path::new(&fname);
-                                if !path.exists() {
+                                let local = Path::new(&filename)
+                                    .parent()
+                                    .map(|d| d.join(&fname))
+                                    .filter(|p| p.exists())
+                                    .map(|p| p.to_string_lossy().to_string());
+                                if let Some(l) = local.filter(|_| !path.exists()) {
+                                    px = l;
+                                    path = Path::new(&px);
+                                } else if !path.exists() {
                                     let mut found = false;
                                     for p in &context.include_directories {
                                         px = p.clone() + "/" + &fname;
@@ -669,7 +697,8 @@ pub fn process<I: BufRead, O: Write>(
                                     output.write_all(format!("; file: {}\n", fname).as_bytes())?;
                                 }
                                 let f = BufReader::new(f);
-                                context.current_filename = fname.clone();
+                                // remember where we are: nested includes resolve their relative paths from here
+                                context.current_filename = path.to_string_lossy().to_string();
                                 context.includes_stack.push((filename.clone(), line));
                                 let mut mapped_lines = process(f, output, context, assembler)?;
                                 context.includes_stack.pop();

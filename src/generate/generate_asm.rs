@@ -1,6 +1,7 @@
 /*
     cc6502 - a subset of C compiler for the 6502 processor
     Copyright (C) 2023 Bruno STEUX
+    Copyright (C) 2026 JCV
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -65,6 +66,11 @@ impl<'a> GeneratorState<'a> {
             protected: false,
             carry_propagation_error: false,
             saved_y: false,
+            saved_x: false,
+            x_indexed: false,
+            y_indexed: false,
+            uses_ccsavx: false,
+            cdfj_constants: HashMap::new(),
             sub_output: None,
         }
     }
@@ -92,7 +98,10 @@ impl<'a> GeneratorState<'a> {
         let nb_bytes;
 
         let mut cycles = match mnemonic {
-            PHA | PLA => 3,
+            // needed for the PHP/PLP pair we put around index restores
+            // (see restore_index_registers_keep_flags)
+            PHA | PLA | PHP => 3,
+            PLP => 4,
             INC | DEC => 4,
             RTS => 6,
             _ => 2,
@@ -518,6 +527,14 @@ impl<'a> GeneratorState<'a> {
             s += &dasm_operand;
         }
 
+        // CDFJ: an immediate load of a datastream symbol (DS0DATA..DS31DATA,
+        // DSCOMM, DSJMP1, DSJMP2, AMPLITUDE) is a fast fetch: it must never be
+        // optimized out nor rewritten.
+        let protected = self.protected
+            || (mnemonic == LDA
+                && self.bankswitching_scheme.starts_with("CDFJ")
+                && is_cdfj_fetcher_operand(&dasm_operand));
+
         if let Some(f) = &self.current_function {
             let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
             let instruction = AsmInstruction {
@@ -526,7 +543,7 @@ impl<'a> GeneratorState<'a> {
                 cycles,
                 cycles_alt,
                 nb_bytes,
-                protected: self.protected,
+                protected,
             };
             code.append_asm(instruction);
         }
@@ -598,6 +615,83 @@ impl<'a> GeneratorState<'a> {
         }
     }
 
+    /// Saves X into ccsavx. The STX goes into a line that was reserved before the
+    /// subscript code was generated: we only find out that X has to come back later.
+    pub(crate) fn asm_save_x(&mut self, line: usize) {
+        self.uses_ccsavx = true;
+        if let Some(f) = &self.current_function {
+            let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+            let instruction = AsmInstruction {
+                mnemonic: STX,
+                dasm_operand: "ccsavx".into(),
+                cycles: 3,
+                cycles_alt: None,
+                nb_bytes: 2,
+                protected: false,
+            };
+            code.set(line, instruction);
+        }
+    }
+
+    /// LDX ccsavx, at the current end of the function
+    pub(crate) fn asm_restore_x(&mut self) {
+        if let Some(f) = &self.current_function {
+            let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+            let instruction = AsmInstruction {
+                mnemonic: LDX,
+                dasm_operand: "ccsavx".into(),
+                cycles: 3,
+                cycles_alt: None,
+                nb_bytes: 2,
+                protected: false,
+            };
+            code.append_asm(instruction);
+        }
+    }
+
+    /// Restores the index registers saved for subscripts (Y in cctmp, X in
+    /// ccsavx). Used after an assignment or at the end of a statement.
+    pub(crate) fn restore_index_registers(&mut self) {
+        self.x_indexed = false;
+        self.y_indexed = false;
+        if self.saved_y {
+            self.asm_restore_y();
+            self.saved_y = false;
+            self.tmp_in_use = false;
+            self.flags = FlagsState::Y;
+            self.carry_flag_ok = false;
+        }
+        if self.saved_x {
+            self.asm_restore_x();
+            self.saved_x = false;
+            self.flags = FlagsState::X;
+            self.carry_flag_ok = false;
+        }
+    }
+
+    /// Same as restore_index_registers, but keeps the processor flags: used
+    /// between a comparison and its branch instruction.
+    pub(crate) fn restore_index_registers_keep_flags(&mut self) -> Result<(), Error> {
+        self.x_indexed = false;
+        self.y_indexed = false;
+        if self.saved_y || self.saved_x {
+            // LDY / LDX would change N and Z, and the branch right after needs them.
+            // PHP/PLP costs 7 cycles, but it's the only safe way to do it.
+            self.sasm(PHP)?;
+            if self.saved_y {
+                self.asm_restore_y();
+                self.saved_y = false;
+                self.tmp_in_use = false;
+            }
+            if self.saved_x {
+                self.asm_restore_x();
+                self.saved_x = false;
+            }
+            self.sasm(PLP)?;
+        }
+        Ok(())
+    }
+
     // Inline code
     pub(crate) fn push_code(&mut self, f: &str, pos: usize) -> Result<(), Error> {
         self.inline_label_counter += 1;
@@ -615,6 +709,14 @@ impl<'a> GeneratorState<'a> {
             code.append_label(format!(".endofinline{}", self.inline_label_counter))
         }
         Ok(())
+    }
+
+    /// True if the code of the function ends with an unconditional jump
+    pub fn function_ends_with_jump(&self, f: &str) -> bool {
+        self.functions_code
+            .get(f)
+            .map(|c| c.ends_with_jump())
+            .unwrap_or(false)
     }
 
     pub fn write_function(&mut self, f: &str) -> Result<usize, std::io::Error> {
@@ -646,6 +748,38 @@ impl<'a> GeneratorState<'a> {
         nb
     }
 
+    /// CDFJ: constants loaded in A are read from a pool of constants stored
+    /// in the bank of the function (one byte per distinct value: CDFJ_K<bank>_<n>)
+    pub fn cdfj_protect_immediate_loads(&mut self, f: &str) -> u32 {
+        let bank = self
+            .compiler_state
+            .functions
+            .get(f)
+            .map(|x| x.bank)
+            .unwrap_or(0);
+        let pool = self.cdfj_constants.entry(bank).or_default();
+        let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
+        let nb = code.cdfj_protect_immediate_loads(&mut |value: &str| {
+            let n = match pool.iter().position(|v| v == value) {
+                Some(n) => n,
+                None => {
+                    pool.push(value.to_string());
+                    pool.len() - 1
+                }
+            };
+            // the label itself is written by the cartridge builder, right after the code
+            // of the bank
+            format!("CDFJ_K{}_{}", bank, n)
+        });
+        if nb > 0 {
+            info!(
+                "#{} immediate loads protected against CDFJ fast fetch in function {}",
+                nb, f
+            );
+        }
+        nb
+    }
+
     pub fn check_branches(&mut self, f: &str) -> u32 {
         let code: &mut AssemblyCode = self.functions_code.get_mut(f).unwrap();
         let nb = code.check_branches();
@@ -671,12 +805,39 @@ impl<'a> GeneratorState<'a> {
                     self.function_is_actually_in_use(fx, functions_actually_in_use);
                 }
             }
+            // Functions referenced by inline assembler (asm("jmp name"))
+            // without this, a C function that is only reached from asm("...") gets dropped
+            // as unused and dasm stops with an undefined label (the SpaceHive kernel did
+            // exactly that)
+            if let Some(code) = self.functions_code.get(f) {
+                for w in code.inline_words() {
+                    if w != f && self.compiler_state.functions.contains_key(&w) {
+                        self.function_is_actually_in_use(&w, functions_actually_in_use);
+                    }
+                }
+            }
         }
     }
 
     pub fn compute_functions_actually_in_use(&mut self) -> Result<(), Error> {
         let mut functions_actually_in_use = HashSet::<String>::new();
         self.function_is_actually_in_use("main", &mut functions_actually_in_use);
+        // Functions referenced by included assembler code (jmp name, jsr name)
+        // same thing for #include "kernel.asm": the asm can jsr / jmp into C code
+        let mut referenced = Vec::new();
+        for a in &self.compiler_state.included_assembler {
+            for line in a.0.lines() {
+                let code = line.split(';').next().unwrap_or("");
+                for word in code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                    if self.compiler_state.functions.contains_key(word) {
+                        referenced.push(word.to_string());
+                    }
+                }
+            }
+        }
+        for f in referenced {
+            self.function_is_actually_in_use(&f, &mut functions_actually_in_use);
+        }
         for i in &self.compiler_state.functions {
             if i.1.interrupt {
                 self.function_is_actually_in_use(i.0, &mut functions_actually_in_use);
@@ -686,4 +847,26 @@ impl<'a> GeneratorState<'a> {
         self.functions_actually_in_use = functions_actually_in_use;
         Ok(())
     }
+}
+
+/// Returns true if a dasm operand is an immediate datastream fetcher symbol
+/// (as defined in cc2600's cdfj.h header).
+pub fn is_cdfj_fetcher_operand(op: &str) -> bool {
+    match op.strip_prefix('#') {
+        Some(n) => is_cdfj_fetcher_name(n.strip_prefix('<').unwrap_or(n)),
+        None => false,
+    }
+}
+
+/// Returns true if a symbol is a CDFJ datastream fetcher (DS0DATA..DS31DATA,
+/// DSCOMM, DSJMP, DSJMP1, DSJMP2, AMPLITUDE)
+pub fn is_cdfj_fetcher_name(name: &str) -> bool {
+    if matches!(name, "DSCOMM" | "DSJMP" | "DSJMP1" | "DSJMP2" | "AMPLITUDE") {
+        return true;
+    }
+    // DS0DATA .. DS31DATA. Anything else (DS32DATA, DSXDATA...) is a normal symbol
+    if let Some(n) = name.strip_prefix("DS").and_then(|n| n.strip_suffix("DATA")) {
+        return n.parse::<u32>().map(|v| v < 32).unwrap_or(false);
+    }
+    false
 }
